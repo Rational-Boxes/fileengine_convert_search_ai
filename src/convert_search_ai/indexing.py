@@ -25,6 +25,7 @@ from typing import Optional
 
 from .chunking import chunk_markdown
 from .config import Config
+from .usage_record import attribute
 
 
 
@@ -164,11 +165,15 @@ class Indexer:
         # and every retry reproduced it exactly.
         texts: list[str] = []
         vectors: list = []
-        for start in range(0, len(chunks), self.batch_size):
-            batch = [c.text for c in chunks[start:start + self.batch_size]]
-            fitted, vecs = self._fit(batch, 0)
-            texts.extend(fitted)
-            vectors.extend(vecs)
+        # The tenant's document being indexed (AI usage record, §5.3). Origin is
+        # inherited: an upload is the tenant's, a reconcile sweep re-indexing for
+        # the platform's own reasons sets origin="platform" around this.
+        with attribute(tenant=tenant, feature="index"):
+            for start in range(0, len(chunks), self.batch_size):
+                batch = [c.text for c in chunks[start:start + self.batch_size]]
+                fitted, vecs = self._fit(batch, 0)
+                texts.extend(fitted)
+                vectors.extend(vecs)
         items = [(i, text, v) for i, (text, v) in enumerate(zip(texts, vectors))]
         self.chunks.replace(tenant, file_uid, items)
         return len(items)

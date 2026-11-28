@@ -32,11 +32,34 @@ _usage_sink: "contextvars.ContextVar[Optional[Callable[[int, int], None]]]" = \
     contextvars.ContextVar("csai_usage_sink", default=None)
 
 
-def report_usage(input_tokens: int, output_tokens: int) -> None:
-    """Called by a provider after each model call with the tokens it reports."""
+def _feed_sinks(input_tokens: int, output_tokens: int) -> None:
+    """Hand a usage report to the enclosing :func:`collect_usage` sink, if any.
+    The headless per-key daily budget is one such listener."""
     sink = _usage_sink.get()
     if sink is not None:
         sink(int(input_tokens or 0), int(output_tokens or 0))
+
+
+def _register_listener() -> None:
+    from .. import usage_record
+    usage_record.set_usage_listener(_feed_sinks)
+
+
+_register_listener()
+
+
+def report_usage(input_tokens: int, output_tokens: int, cached_input_tokens: int = 0) -> None:
+    """Report usage from a provider that does not use
+    :func:`~convert_search_ai.usage_record.model_call`.
+
+    It always records: the sinks see it, and so does the AI usage record
+    (PLAN_usage_accounting_api.md §5.3) as a call of its own, so a provider that
+    only knows this function is still counted. The built-in providers report
+    through ``model_call`` instead, which records once per request with the
+    provider, model and outcome."""
+    _feed_sinks(input_tokens, output_tokens)
+    from ..usage_record import record_standalone
+    record_standalone(input_tokens, output_tokens, cached_input_tokens)
 
 
 @contextlib.contextmanager
@@ -52,6 +75,11 @@ def collect_usage(sink: Callable[[int, int], None]):
 class EmbeddingProvider(ABC):
     model_id: str = "embedding"
     dimension: int = 1024
+    # Who bills for this provider and where it runs, for the AI usage record.
+    # Set by the factory from configuration (CSAI_EMBEDDING_PROVIDER_NAME /
+    # CSAI_EMBEDDING_HOSTING).
+    usage_provider: str = ""
+    usage_hosting: str = "external"
 
     @abstractmethod
     def embed(self, texts: List[str]) -> List[List[float]]:
@@ -63,6 +91,10 @@ class EmbeddingProvider(ABC):
 
 class ChatProvider(ABC):
     model_id: str = "chat"
+    # As on EmbeddingProvider: set by the factory (CSAI_CHAT_PROVIDER_NAME /
+    # CSAI_CHAT_HOSTING, or the extraction overlay's CSAI_EXTRACT_*).
+    usage_provider: str = ""
+    usage_hosting: str = "external"
     # Whether this provider can drive the tool-calling loop (``run_tools``). When
     # False, the chat service uses ``stream`` and never offers tools.
     supports_tools: bool = False

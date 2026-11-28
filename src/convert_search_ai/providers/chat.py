@@ -21,18 +21,48 @@ import json
 import os
 from typing import Iterator, List, Optional
 
-from .base import ChatProvider, report_usage
+from ..usage_record import model_call
+from .base import ChatProvider
 
 
-def _report_anthropic(message) -> None:
-    u = getattr(message, "usage", None)
-    if u is not None:
-        report_usage(getattr(u, "input_tokens", 0), getattr(u, "output_tokens", 0))
+# Token semantics in the usage record, the same for every provider:
+#   input_tokens        = ALL input tokens the request was charged for, cached included
+#   cached_input_tokens = the part of input_tokens served from the provider's cache
+#   output_tokens       = generated tokens
+# OpenAI-compatible APIs already count cached tokens inside prompt_tokens
+# (prompt_tokens_details.cached_tokens is a subset). Anthropic reports them apart
+# (input_tokens excludes cache reads and writes), so they are added back here.
+
+def _anthropic_usage(call, usage) -> None:
+    if usage is None:
+        return
+    base = getattr(usage, "input_tokens", 0) or 0
+    read = getattr(usage, "cache_read_input_tokens", 0) or 0
+    write = getattr(usage, "cache_creation_input_tokens", 0) or 0
+    call.usage(base + read + write, getattr(usage, "output_tokens", 0) or 0, read)
 
 
-def _report_openai(usage) -> None:
-    if usage is not None:
-        report_usage(getattr(usage, "prompt_tokens", 0), getattr(usage, "completion_tokens", 0))
+def _anthropic_final(call, message) -> None:
+    _anthropic_usage(call, getattr(message, "usage", None))
+
+
+def _anthropic_snapshot(call, stream) -> None:
+    """A stream the consumer stopped reading: Anthropic's message snapshot has the
+    input tokens from the first event and the output so far."""
+    try:
+        snap = getattr(stream, "current_message_snapshot", None)
+    except Exception:  # noqa: BLE001 - no snapshot yet
+        snap = None
+    _anthropic_usage(call, getattr(snap, "usage", None))
+
+
+def _openai_usage(call, usage) -> None:
+    if usage is None:
+        return
+    details = getattr(usage, "prompt_tokens_details", None)
+    cached = (getattr(details, "cached_tokens", 0) if details is not None else 0) or 0
+    call.usage(getattr(usage, "prompt_tokens", 0) or 0,
+               getattr(usage, "completion_tokens", 0) or 0, cached)
 
 
 def _import(module: str, extra: str, *, is_default: bool = False):
@@ -75,10 +105,16 @@ class AnthropicChatProvider(ChatProvider):
         kwargs = dict(model=self.model_id, max_tokens=self.max_tokens, messages=messages)
         if system:
             kwargs["system"] = system
-        with client.messages.stream(**kwargs) as stream:
-            for text in stream.text_stream:
-                yield text
-            _report_anthropic(stream.get_final_message())
+        with model_call(self, messages=messages, system=system) as call:
+            with client.messages.stream(**kwargs) as stream:
+                try:
+                    for text in stream.text_stream:
+                        call.output(text)
+                        yield text
+                except GeneratorExit:
+                    _anthropic_snapshot(call, stream)
+                    raise
+                _anthropic_final(call, stream.get_final_message())
 
     def complete_json(self, messages: List[dict], *, system: Optional[str] = None) -> str:
         anthropic = _import('anthropic', 'anthropic', is_default=True)
@@ -86,9 +122,12 @@ class AnthropicChatProvider(ChatProvider):
         kwargs = dict(model=self.model_id, max_tokens=self.max_tokens, messages=messages)
         if system:
             kwargs["system"] = system
-        msg = client.messages.create(**kwargs)
-        _report_anthropic(msg)
-        return "".join(getattr(b, "text", "") for b in msg.content)
+        with model_call(self, messages=messages, system=system) as call:
+            msg = client.messages.create(**kwargs)
+            _anthropic_final(call, msg)
+            text = "".join(getattr(b, "text", "") for b in msg.content)
+            call.output(text)
+        return text
 
     def run_tools(self, messages, *, system=None, tools=None, execute=None,
                   max_iterations=4) -> Iterator[dict]:
@@ -102,11 +141,17 @@ class AnthropicChatProvider(ChatProvider):
                           messages=msgs, tools=anth_tools)
             if system:
                 kwargs["system"] = system
-            with client.messages.stream(**kwargs) as stream:
-                for text in stream.text_stream:
-                    yield {"type": "text", "text": text}
-                final = stream.get_final_message()
-            _report_anthropic(final)
+            with model_call(self, messages=msgs, system=system) as call:
+                with client.messages.stream(**kwargs) as stream:
+                    try:
+                        for text in stream.text_stream:
+                            call.output(text)
+                            yield {"type": "text", "text": text}
+                    except GeneratorExit:
+                        _anthropic_snapshot(call, stream)
+                        raise
+                    final = stream.get_final_message()
+                _anthropic_final(call, final)
             tool_uses = [b for b in final.content if getattr(b, "type", None) == "tool_use"]
             if not tool_uses:
                 return
@@ -122,10 +167,16 @@ class AnthropicChatProvider(ChatProvider):
         kwargs = dict(model=self.model_id, max_tokens=self.max_tokens, messages=msgs)
         if system:
             kwargs["system"] = system
-        with client.messages.stream(**kwargs) as stream:
-            for text in stream.text_stream:
-                yield {"type": "text", "text": text}
-            _report_anthropic(stream.get_final_message())
+        with model_call(self, messages=msgs, system=system) as call:
+            with client.messages.stream(**kwargs) as stream:
+                try:
+                    for text in stream.text_stream:
+                        call.output(text)
+                        yield {"type": "text", "text": text}
+                except GeneratorExit:
+                    _anthropic_snapshot(call, stream)
+                    raise
+                _anthropic_final(call, stream.get_final_message())
 
 
 class OpenAICompatibleChatProvider(ChatProvider):
@@ -157,22 +208,27 @@ class OpenAICompatibleChatProvider(ChatProvider):
     def stream(self, messages: List[dict], *, system: Optional[str] = None) -> Iterator[str]:
         client = self._client()
         msgs = ([{"role": "system", "content": system}] if system else []) + list(messages)
-        completion = client.chat.completions.create(
-            model=self.model_id, messages=msgs, max_tokens=self.max_tokens, stream=True,
-            **self._usage_opt())
-        try:
-            for chunk in completion:
-                _report_openai(getattr(chunk, "usage", None))
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta.content
-                if delta:
-                    yield delta
-        finally:
-            # A consumer that stops reading (a headless client went away) closes
-            # the generator; close the HTTP stream too, or the provider keeps
-            # generating — and billing — to the end.
-            _close(completion)
+        with model_call(self, messages=msgs) as call:
+            completion = client.chat.completions.create(
+                model=self.model_id, messages=msgs, max_tokens=self.max_tokens, stream=True,
+                **self._usage_opt())
+            usage = _LastUsage(call)
+            try:
+                for chunk in completion:
+                    usage.see(getattr(chunk, "usage", None))
+                    if not chunk.choices:
+                        continue
+                    delta = chunk.choices[0].delta.content
+                    if delta:
+                        call.output(delta)
+                        yield delta
+            finally:
+                # Report the usage chunk (or the last one seen, if the consumer
+                # stopped early). A consumer that stops reading (a headless client
+                # went away) closes the generator; close the HTTP stream too, or
+                # the provider keeps generating — and billing — to the end.
+                usage.report()
+                _close(completion)
 
     def _usage_opt(self) -> dict:
         return {"stream_options": {"include_usage": True}} if self.stream_usage else {}
@@ -183,9 +239,12 @@ class OpenAICompatibleChatProvider(ChatProvider):
         kwargs = dict(model=self.model_id, messages=msgs, max_tokens=self.max_tokens)
         if self.json_mode:
             kwargs["response_format"] = {"type": "json_object"}
-        resp = client.chat.completions.create(**kwargs)
-        _report_openai(getattr(resp, "usage", None))
-        return (resp.choices[0].message.content or "") if resp.choices else ""
+        with model_call(self, messages=msgs) as call:
+            resp = client.chat.completions.create(**kwargs)
+            _openai_usage(call, getattr(resp, "usage", None))
+            text = (resp.choices[0].message.content or "") if resp.choices else ""
+            call.output(text)
+        return text
 
     def run_tools(self, messages, *, system=None, tools=None, execute=None,
                   max_iterations=4) -> Iterator[dict]:
@@ -195,26 +254,33 @@ class OpenAICompatibleChatProvider(ChatProvider):
             for t in (tools or [])]
         msgs = ([{"role": "system", "content": system}] if system else []) + list(messages)
         for _ in range(max(1, max_iterations)):
-            completion = client.chat.completions.create(
-                model=self.model_id, messages=msgs, tools=oa_tools,
-                max_tokens=self.max_tokens, stream=True, **self._usage_opt())
             text_acc, calls = "", {}  # tc.index -> {id, name, args}
-            for chunk in _closing(completion):
-                _report_openai(getattr(chunk, "usage", None))
-                if not chunk.choices:
-                    continue
-                delta = chunk.choices[0].delta
-                if getattr(delta, "content", None):
-                    text_acc += delta.content
-                    yield {"type": "text", "text": delta.content}
-                for tc in (getattr(delta, "tool_calls", None) or []):
-                    slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
-                    if tc.id:
-                        slot["id"] = tc.id
-                    if tc.function and tc.function.name:
-                        slot["name"] = tc.function.name
-                    if tc.function and tc.function.arguments:
-                        slot["args"] += tc.function.arguments
+            with model_call(self, messages=msgs) as call:
+                completion = client.chat.completions.create(
+                    model=self.model_id, messages=msgs, tools=oa_tools,
+                    max_tokens=self.max_tokens, stream=True, **self._usage_opt())
+                usage = _LastUsage(call)
+                try:
+                    for chunk in _closing(completion):
+                        usage.see(getattr(chunk, "usage", None))
+                        if not chunk.choices:
+                            continue
+                        delta = chunk.choices[0].delta
+                        if getattr(delta, "content", None):
+                            text_acc += delta.content
+                            call.output(delta.content)
+                            yield {"type": "text", "text": delta.content}
+                        for tc in (getattr(delta, "tool_calls", None) or []):
+                            slot = calls.setdefault(tc.index, {"id": "", "name": "", "args": ""})
+                            if tc.id:
+                                slot["id"] = tc.id
+                            if tc.function and tc.function.name:
+                                slot["name"] = tc.function.name
+                            if tc.function and tc.function.arguments:
+                                slot["args"] += tc.function.arguments
+                                call.output(tc.function.arguments)
+                finally:
+                    usage.report()
             if not calls:
                 return
             msgs.append({"role": "assistant", "content": text_acc or None, "tool_calls": [
@@ -231,13 +297,38 @@ class OpenAICompatibleChatProvider(ChatProvider):
                 yield {"type": "tool_result", "name": s["name"]}
                 msgs.append({"role": "tool", "tool_call_id": s["id"], "content": text})
         # Iterations exhausted — force a final, tool-free answer.
-        completion = client.chat.completions.create(
-            model=self.model_id, messages=msgs, max_tokens=self.max_tokens, stream=True,
-            **self._usage_opt())
-        for chunk in _closing(completion):
-            _report_openai(getattr(chunk, "usage", None))
-            if chunk.choices and getattr(chunk.choices[0].delta, "content", None):
-                yield {"type": "text", "text": chunk.choices[0].delta.content}
+        with model_call(self, messages=msgs) as call:
+            completion = client.chat.completions.create(
+                model=self.model_id, messages=msgs, max_tokens=self.max_tokens, stream=True,
+                **self._usage_opt())
+            usage = _LastUsage(call)
+            try:
+                for chunk in _closing(completion):
+                    usage.see(getattr(chunk, "usage", None))
+                    if chunk.choices and getattr(chunk.choices[0].delta, "content", None):
+                        call.output(chunk.choices[0].delta.content)
+                        yield {"type": "text", "text": chunk.choices[0].delta.content}
+            finally:
+                usage.report()
+
+
+class _LastUsage:
+    """The usage of a streamed OpenAI-compatible completion. With
+    ``include_usage`` the server sends it once, in a final chunk; a server that
+    repeats it cumulatively on every chunk would be over-counted by summing, so
+    only the LAST one seen is reported, once."""
+
+    def __init__(self, call):
+        self.call, self.last, self.done = call, None, False
+
+    def see(self, usage) -> None:
+        if usage is not None:
+            self.last = usage
+
+    def report(self) -> None:
+        if not self.done:
+            self.done = True
+            _openai_usage(self.call, self.last)
 
 
 def _close(completion) -> None:

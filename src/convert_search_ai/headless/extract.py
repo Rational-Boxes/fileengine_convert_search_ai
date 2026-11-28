@@ -49,6 +49,7 @@ from typing import Callable, Iterable, List, Optional
 
 from .. import audit
 from ..providers.base import collect_usage
+from ..usage_record import attribute
 
 log = logging.getLogger("convert_search_ai.headless.extract")
 
@@ -462,6 +463,13 @@ class Extractor:
 
     def extract_one(self, identity, req: ExtractRequest, t: Target) -> dict:
         """One ``item``. Never raises for a per-file problem."""
+        # Every model call for this item is the tenant's extraction (AI usage
+        # record, §5.3) — the /v1/extract route, a prompt-set test and a
+        # folder-action job all come through here.
+        with attribute(tenant=identity.tenant, feature="extract"):
+            return self._extract_one(identity, req, t)
+
+    def _extract_one(self, identity, req: ExtractRequest, t: Target) -> dict:
         base = {"file_uid": t.file_uid, "name": t.name, "version": t.version}
         if t.skipped:
             return {**base, "skipped": t.skipped}
@@ -603,6 +611,10 @@ class Extractor:
         """One ``item`` for pasted text (builder test, §4.3): the text is the
         document's Markdown; quotes are checked and offsets given against it.
         Nothing is cached."""
+        with attribute(tenant=identity.tenant, feature="extract"):
+            return self._extract_text(identity, req, name, text)
+
+    def _extract_text(self, identity, req: ExtractRequest, name: str, text: str) -> dict:
         model = getattr(self.chat, "model_id", "")
         spent = [0]
 

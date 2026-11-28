@@ -296,6 +296,25 @@ class Config:
         self.chat_stream_usage = _bool("CSAI_CHAT_STREAM_USAGE", True)
         self.chat_json_mode = _bool("CSAI_CHAT_JSON_MODE", True)
 
+        # --- AI usage record (PLAN_usage_accounting_api.md §5.3) ---
+        # Who bills for each model, and whether it runs on our own hardware.
+        # The provider KIND (openai-compatible, ollama, ...) says how csai talks to
+        # an endpoint, not who charges for it, so the name is configured, never
+        # guessed from a URL. Empty name = the provider kind; empty hosting =
+        # "self" for ollama, "external" otherwise.
+        self.chat_provider_name = _env("CSAI_CHAT_PROVIDER_NAME", "")
+        self.chat_hosting = _env("CSAI_CHAT_HOSTING", "")
+        self.embedding_provider_name = _env("CSAI_EMBEDDING_PROVIDER_NAME", "")
+        self.embedding_hosting = _env("CSAI_EMBEDDING_HOSTING", "")
+        # Extraction models (CSAI_EXTRACT_MODELS) with an endpoint of their own; an
+        # entry's own provider_name/hosting keys win over these.
+        self.extract_provider_name = _env("CSAI_EXTRACT_PROVIDER_NAME", "")
+        self.extract_hosting = _env("CSAI_EXTRACT_HOSTING", "")
+        # One row per model call in public.llm_usage. Off only for a deployment
+        # with no use for it; the service starts either way.
+        self.llm_usage_enabled = _bool("CSAI_LLM_USAGE_ENABLED", True)
+        self.llm_usage_retention_months = int(_env("CSAI_LLM_USAGE_RETENTION_MONTHS", "25"))
+
         # --- Headless API (design_documents/HEADLESS_RESEARCH_API.md) ---
         # Per-API-key limits (§3.8); a session without a key gets the same limits
         # per user. `warn_ratio` is where a limit's state turns to "warning".

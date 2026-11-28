@@ -25,6 +25,7 @@ import logging
 from typing import Dict, Optional
 
 from . import mime as mimelib
+from .usage_record import attribute
 
 log = logging.getLogger("convert_search_ai.reconcile")
 
@@ -167,8 +168,11 @@ def sweep_tenant(store, registry, pipeline, tenant: str, *,
             # force=True: a row sitting at 'converted' is inside the pipeline's
             # idempotency guard, and that guard is exactly what has been hiding
             # these. Reason 2 only ever selects rows the guard would skip.
-            outcome = pipeline.convert(row.file_uid, tenant, force=True,
-                                       max_bytes=max_bytes)
+            # Re-converting for the platform's own reasons: AI spending here is
+            # never the tenant's (D7), so origin="platform".
+            with attribute(tenant=tenant, feature="index", origin="platform"):
+                outcome = pipeline.convert(row.file_uid, tenant, force=True,
+                                           max_bytes=max_bytes)
             counts[outcome.status] = counts.get(outcome.status, 0) + 1
             # Counted apart from the ordinary 'skipped' (up-to-date, erased, a
             # directory). Those mean "nothing to do"; this one means "there is
@@ -261,7 +265,10 @@ def reconcile_tenant(mf, pipeline, tenant: str, *, max_files: Optional[int] = No
                             e.uid, e.name, e.size, max_bytes)
                 continue
             try:
-                outcome = pipeline.convert(e.uid, tenant, max_bytes=max_bytes)
+                # The platform indexing what it finds missing: origin="platform"
+                # (D7), so the tenant is not billed for the platform's catch-up.
+                with attribute(tenant=tenant, feature="index", origin="platform"):
+                    outcome = pipeline.convert(e.uid, tenant, max_bytes=max_bytes)
                 counts[outcome.status] = counts.get(outcome.status, 0) + 1
             except Exception:
                 counts["error"] += 1

@@ -407,6 +407,9 @@ def main() -> None:
     logging.basicConfig(level=logging.INFO)
     load_dotenv()
     config = Config()
+    # The worker embeds every uploaded document: record those calls too (§5.3).
+    from . import usage_record
+    usage_record.install(config)
     ingestor = build_ingestor(config)
     if getattr(config, "reconcile_on_startup", True):
         startup_sweep(config)

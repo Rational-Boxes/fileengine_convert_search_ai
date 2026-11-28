@@ -205,7 +205,9 @@ def build_app(config: Config | None = None, *, search: SearchService | None = No
     # monitoring routes. Reports process and per-thread state so a stuck or
     # leaking service is visible to the same scraper that watches the core.
     from . import metrics as _fe_metrics
-    _fe_metrics.install(app, "convert_search_ai", [], {"version": str(__version__)})
+    from . import usage_record as _usage
+    _fe_metrics.install(app, "convert_search_ai", [_usage.metrics_collector],
+                        {"version": str(__version__)})
 
     return app
 
@@ -218,7 +220,14 @@ def create_app() -> FastAPI:
     ``main``, otherwise CSAI_* settings (e.g. CSAI_CHAT_PROVIDER) won't be read and
     the chat provider falls back to its ``anthropic`` default."""
     load_dotenv()
-    return build_app(Config(), enable_event_invalidation=True, enable_extract_jobs=True)
+    config = Config()
+    # One row per model call in public.llm_usage (PLAN_usage_accounting_api.md
+    # §5.3). Here, not in build_app, so tests stay hermetic; the API process owns
+    # the retention pass. A database that cannot be reached leaves recording off,
+    # loudly, and the service starts anyway.
+    from . import usage_record
+    usage_record.install(config, retention=True)
+    return build_app(config, enable_event_invalidation=True, enable_extract_jobs=True)
 
 
 def main() -> None:

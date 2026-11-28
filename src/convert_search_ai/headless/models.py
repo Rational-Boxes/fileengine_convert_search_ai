@@ -40,7 +40,7 @@ from typing import List, Optional, Tuple
 
 _ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:-]{0,63}")
 _ALLOWED = {"id", "label", "model", "provider", "base_url", "max_tokens", "json_mode",
-            "api_key_env"}
+            "api_key_env", "provider_name", "hosting"}
 
 
 class ModelConfigError(ValueError):
@@ -148,6 +148,17 @@ class ModelRegistry:
             overlay.chat_max_tokens = int(entry["max_tokens"])
         if entry.get("json_mode") is not None:
             overlay.chat_json_mode = bool(entry["json_mode"])
+        # Who bills for this model, for the AI usage record: the entry's own
+        # provider_name/hosting, else CSAI_EXTRACT_PROVIDER_NAME/_HOSTING, else —
+        # only when the entry reuses the chat endpoint — the chat's. A different
+        # endpoint must not inherit the chat provider's name.
+        own_endpoint = bool(entry.get("provider") or entry.get("base_url"))
+        overlay.chat_provider_name = (
+            entry.get("provider_name") or getattr(self.config, "extract_provider_name", "")
+            or ("" if own_endpoint else getattr(self.config, "chat_provider_name", "")))
+        overlay.chat_hosting = (
+            entry.get("hosting") or getattr(self.config, "extract_hosting", "")
+            or ("" if own_endpoint else getattr(self.config, "chat_hosting", "")))
         return make_chat_provider(overlay)
 
 
