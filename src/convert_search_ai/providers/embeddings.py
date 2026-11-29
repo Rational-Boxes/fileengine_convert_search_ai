@@ -21,6 +21,7 @@ import math
 import os
 from typing import List
 
+from ..usage_record import model_call
 from .base import EmbeddingProvider
 
 
@@ -59,7 +60,12 @@ class VoyageEmbeddingProvider(EmbeddingProvider):
     def embed(self, texts: List[str]) -> List[List[float]]:
         import voyageai
         client = voyageai.Client(api_key=self._key)
-        return client.embed(texts, model=self.model_id, input_type="document").embeddings
+        with model_call(self, texts=texts) as call:
+            result = client.embed(texts, model=self.model_id, input_type="document")
+            total = getattr(result, "total_tokens", None)
+            if total is not None:
+                call.usage(total, 0)
+        return result.embeddings
 
 
 class OpenAIEmbeddingProvider(EmbeddingProvider):
@@ -85,5 +91,12 @@ class OpenAIEmbeddingProvider(EmbeddingProvider):
         kwargs = {"model": self.model_id, "input": texts}
         if self.send_dimensions and self.dimension:
             kwargs["dimensions"] = self.dimension
-        resp = client.embeddings.create(**kwargs)
+        with model_call(self, texts=texts) as call:
+            resp = client.embeddings.create(**kwargs)
+            # The OpenAI-compatible embeddings response (DeepInfra included)
+            # carries usage.prompt_tokens; an embedding has no output tokens.
+            usage = getattr(resp, "usage", None)
+            if usage is not None:
+                call.usage(getattr(usage, "prompt_tokens", 0) or
+                           getattr(usage, "total_tokens", 0) or 0, 0)
         return [d.embedding for d in resp.data]

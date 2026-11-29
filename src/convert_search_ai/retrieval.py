@@ -24,6 +24,7 @@ import logging
 from typing import List, Optional
 
 from .config import Config
+from .usage_record import attribute
 from .permissions import PermissionGate
 from .vectorstore import ChunkStore, RetrievedChunk
 
@@ -57,7 +58,11 @@ class Retriever:
         if not query or not query.strip():
             return []
         scoped = bool(scope_folder_uids)
-        qv = self.embedder.embed_query(query)
+        # Embedding the query is the tenant's search (AI usage record, §5.3),
+        # whether it came from a search route, a chat turn or a chat tool; the
+        # enclosing attribution keeps its request id and origin.
+        with attribute(tenant=getattr(identity, "tenant", "") or "", feature="query"):
+            qv = self.embedder.embed_query(query)
         mf = self._client(identity)
         try:
             file_uids: Optional[set] = None

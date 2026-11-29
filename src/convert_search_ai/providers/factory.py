@@ -26,7 +26,27 @@ _OPENAI_COMPATIBLE = ("openai", "ollama", "openai-compatible")
 _OLLAMA_DEFAULT_BASE_URL = "http://localhost:11434/v1"
 
 
+def _usage_identity(provider, kind: str, name: str = "", hosting: str = ""):
+    """Label ``provider`` for the AI usage record (PLAN_usage_accounting_api.md
+    §5.3): who bills for it and whether it is self-hosted. From configuration,
+    never guessed from a URL — ``openai-compatible`` says how csai talks to a
+    provider, not who bills for it. Defaults: the provider kind as the name, and
+    ``self`` for Ollama, ``external`` for everything else."""
+    provider.usage_provider = (name or "").strip() or kind
+    h = (hosting or "").strip().lower()
+    provider.usage_hosting = h if h in ("self", "external") else (
+        "self" if kind == "ollama" else "external")
+    return provider
+
+
 def make_embedding_provider(config) -> EmbeddingProvider:
+    p = _make_embedding_provider(config)
+    kind = (getattr(config, "embedding_provider", "") or "hash").lower()
+    return _usage_identity(p, kind, getattr(config, "embedding_provider_name", ""),
+                           getattr(config, "embedding_hosting", ""))
+
+
+def _make_embedding_provider(config) -> EmbeddingProvider:
     name = (getattr(config, "embedding_provider", "") or "hash").lower()
     dim = getattr(config, "embedding_dimension", 1024)
     model = getattr(config, "embedding_model", "") or None
@@ -48,6 +68,13 @@ def make_embedding_provider(config) -> EmbeddingProvider:
 
 
 def make_chat_provider(config) -> ChatProvider:
+    p = _make_chat_provider(config)
+    kind = (getattr(config, "chat_provider", "") or "anthropic").lower()
+    return _usage_identity(p, kind, getattr(config, "chat_provider_name", ""),
+                           getattr(config, "chat_hosting", ""))
+
+
+def _make_chat_provider(config) -> ChatProvider:
     name = (getattr(config, "chat_provider", "") or "anthropic").lower()
     model = getattr(config, "chat_model", "") or "claude-sonnet-4-6"
     max_tokens = int(getattr(config, "chat_max_tokens", 8192))

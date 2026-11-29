@@ -40,6 +40,7 @@ from .. import audit
 from ..api import _identity, _ingestor
 from ..ldap_auth import Identity
 from ..providers.base import collect_usage
+from ..usage_record import attribute
 from . import usage as usage_mod
 from .extract import ExtractRequestError, Extractor, parse_request
 from .sse import SSE_HEADERS, EventRun, EventStreamResponse, wants_json
@@ -327,9 +328,11 @@ async def extract(request: Request, body: ExtractBody,
                 "schema": req.schema, "instructions": req.instructions, "cache": req.cache})
             req.run_id = run_id or ""
             try:
-                summary = extractor.run(
-                    identity, req, emit, cancelled,
-                    on_item=lambda item: _save(s.runs.add_result, identity, run_id, item))
+                with attribute(tenant=identity.tenant, feature="extract", origin="tenant",
+                               request_id=run_id or None):
+                    summary = extractor.run(
+                        identity, req, emit, cancelled,
+                        on_item=lambda item: _save(s.runs.add_result, identity, run_id, item))
             except ExtractRequestError as e:
                 emit("error", {"error": str(e), "kind": "bad_request"})
                 summary = {"error": str(e)}
@@ -422,7 +425,9 @@ async def research(request: Request, body: ResearchBody,
                 broker = ConsentBroker(emit_consent, new_id=lambda: secrets.token_urlsafe(18),
                                        timeout_s=consent_timeout)
             parts, citations, report = [], [], None
-            with s.relay.listen(identity, run_id or ""), collect_usage(sink):
+            with s.relay.listen(identity, run_id or ""), collect_usage(sink), \
+                    attribute(tenant=identity.tenant, feature="research", origin="tenant",
+                              request_id=run_id or None):
                 gen = chat.answer(identity, message=body.message,
                                   system_prompt=body.system_prompt, history=body.history,
                                   k=body.k, web_search=body.web_search,

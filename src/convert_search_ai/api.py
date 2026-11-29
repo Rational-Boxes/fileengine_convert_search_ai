@@ -31,6 +31,7 @@ build_app() wires the shared services onto app.state and includes this router.
 Handlers read those services from request/websocket ``app.state``."""
 from __future__ import annotations
 
+import contextlib
 import logging
 import secrets
 from functools import partial
@@ -57,6 +58,7 @@ from .bridge_auth import AuthUnavailable
 from .http_auth import (GeneratedKeyPresented, extract_tenant, resolve_identity,
                         resolve_identity_or_none)
 from .ldap_auth import Identity, authenticate
+from .usage_record import attribute
 
 router = APIRouter()
 
@@ -510,8 +512,10 @@ async def _stream_answer(ws: WebSocket, chat_service, identity, payload: dict, m
                          if isinstance(f, dict) and str(f.get("uid") or "").strip()]
 
     def produce():
+        # The worker thread is where the model calls happen, so the AI usage
+        # attribution (§5.3) is set here, not in the coroutine.
         try:
-            for ev in chat_service.answer(
+            answer = chat_service.answer(
                 identity, message=message,
                 system_prompt=payload.get("system_prompt", ""),
                 history=payload.get("history") or [],
@@ -522,8 +526,15 @@ async def _stream_answer(ws: WebSocket, chat_service, identity, payload: dict, m
                 scope_folder_uids=scope_folder_uids or None,
                 app_url=app_url,
                 consent=broker.request,
-            ):
-                anyio.from_thread.run(send.send, ev)
+            )
+            # closing(): a socket that drops mid-answer makes send() raise below;
+            # the answer generator, and the model stream inside it, is then closed
+            # at once and recorded as cancelled rather than left to the GC.
+            with attribute(tenant=getattr(identity, "tenant", "") or "", feature="chat",
+                           origin="tenant", request_id=conversation_id or None), \
+                    contextlib.closing(answer):
+                for ev in answer:
+                    anyio.from_thread.run(send.send, ev)
         except Exception as e:  # surface, don't crash the socket loop
             anyio.from_thread.run(send.send, {"type": "error", "error": str(e)})
         finally:
