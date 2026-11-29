@@ -17,8 +17,8 @@
 
 Ported from the FileEngine MCP server (which mirrors the WebDAV/HTTP bridges):
 a real bind authenticates the user, roles come from group membership, and a
-tenant's ``administrators`` group maps to the core's ``system_admin`` role. The
-resolved identity is forwarded to the gRPC core, which enforces ACLs."""
+tenant's ``administrators`` group maps to the core's ``tenant_admin`` role (never
+``system_admin``; S12). The resolved identity is forwarded to the gRPC core, which enforces ACLs."""
 from dataclasses import dataclass, field
 from typing import List, Optional
 

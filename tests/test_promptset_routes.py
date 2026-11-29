@@ -46,14 +46,18 @@ def ctx(env):
     return client, app, auth, model, _editor_headers()
 
 
-def _editor_headers():
-    """A browser session (no key) of a tenant administrator."""
+def _editor_headers(roles=("users", "administrators")):
+    """A browser session (no key) of a tenant administrator.
+
+    The bridge mints the GROUP name (`administrators`) into the token; a
+    literal `tenant_admin` in a token's roles map is a forgery and is stripped
+    (tenant_access, S1/S12)."""
     import hashlib
     import hmac
     from test_headless_routes import SECRET, _b64
     h = _b64(json.dumps({"alg": "HS256", "typ": "JWT"}).encode())
     p = _b64(json.dumps({"sub": "ed@x.com", "tenant": "default", "exp": 4102444800,
-                         "roles": {"default": ["users", "tenant_admin"]}}).encode())
+                         "roles": {"default": list(roles)}}).encode())
     sig = _b64(hmac.new(SECRET.encode(), f"{h}.{p}".encode(), hashlib.sha256).digest())
     return {"Authorization": f"Bearer {h}.{p}.{sig}", "X-Tenant": "default"}
 
@@ -196,6 +200,17 @@ def test_tests_and_builder_writes_are_for_editors_in_the_web_app(ctx):
                        json={"set": SET, "text": "x"}).status_code == 403
     assert client.post("/v1/prompt-sets", headers=auth, json=SET).status_code == 403
     assert client.post("/v1/prompt-sets/import", headers=auth, content=YAML).status_code == 403
+
+
+@pytest.mark.parametrize("forged", ["tenant_admin", "system_admin", "System_Admin"])
+def test_a_reserved_role_in_a_token_makes_no_editor(ctx, forged):
+    """A tenant could name a group `system_admin` / `tenant_admin`; the token
+    then carries it, but it must confer nothing here (S1/S12)."""
+    client, app, auth, model, _ = ctx
+    ed = _editor_headers(("users", forged))
+    r = client.post("/v1/prompt-sets/test", headers={**ed, "Accept": "application/json"},
+                    json={"set": SET, "text": "| Fire resistance | EI 60 |"})
+    assert r.status_code == 403, r.text
 
 
 def test_yaml_export_and_import_over_http(ctx):
