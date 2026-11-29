@@ -111,3 +111,23 @@ live_db = pytest.mark.skipif(not _db_up(), reason="Postgres (CSAI_PG_*) not reac
 def config():
     from convert_search_ai.config import Config
     return Config()
+
+
+@pytest.fixture(autouse=True)
+def _no_revocation_epoch(request, monkeypatch):
+    """Unit tests must not read the S5 revocation epoch from a real Redis.
+
+    Every bridge JWT with a ``sub`` now asks for ``auth:revoked_user:*``; against
+    an unreachable (or password-protected) dev Redis that is "unknown", which
+    fails closed and turns every bridge-authenticated route test into a 503.
+    Only the epoch lookup is replaced (no suspension recorded); the jti path
+    keeps its real behaviour, and tests that exercise the epoch install their
+    own checker. Live tests keep the real one.
+    """
+    if request.node.get_closest_marker("live"):
+        yield
+        return
+    from convert_search_ai import token_revocation as tr
+    monkeypatch.setattr(tr, "_default",
+                        tr.RevocationChecker.from_env(epoch_lookup=lambda key: tr.NO_EPOCH))
+    yield
