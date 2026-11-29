@@ -86,6 +86,16 @@ class BridgeTokenVerifier:
                 raise AuthUnavailable()
             if v != token_revocation.PERMIT:
                 return None
+            # S5 auto_disable: a suspension in the tenant this request acts in
+            # writes a per-user revocation epoch; a session issued at or before
+            # it is refused here, not honoured until its exp.
+            active = tenant or claims.get("tenant") or "default"
+            uv = token_revocation.user_verdict(
+                active, str(claims.get("sub") or ""), claims.get("iat"))
+            if uv == token_revocation.UNAVAILABLE:
+                raise AuthUnavailable()
+            if uv != token_revocation.PERMIT:
+                return None
             got = identity_from_claims(claims, tenant)
             if got is None:
                 return None
