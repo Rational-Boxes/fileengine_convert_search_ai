@@ -55,8 +55,9 @@ def client_for(identity: Identity, config) -> ManagedFiles:
     ``tenant_admin`` role, so CSAI resolves the **same** effective permissions the
     REST/WebDAV doors do. Without this, CSAI under-privileges tenant admins — e.g.
     denying WRITE (and blocking ONLYOFFICE editing) on files they can edit via the
-    SPA. The global ``system_admin`` bypass is deliberately NOT added (it is granted
-    only to actual ``system_admin`` group members, carried verbatim)."""
+    SPA. The global ``system_admin`` bypass is deliberately NOT added, and no user
+    credential carries it: tenant_access strips reserved names (S1/S12). Only
+    :func:`agent_client` (the service's own identity) attaches it."""
     roles = list(identity.roles or [])
     if "administrators" in roles and "tenant_admin" not in roles:
         roles.append("tenant_admin")
