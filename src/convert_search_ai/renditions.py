@@ -26,6 +26,7 @@ import logging
 import re
 from typing import List, Optional, Tuple
 
+from .linearize import linearized
 from .plugins.base import Rendition
 
 log = logging.getLogger("convert_search_ai.renditions")
@@ -166,7 +167,15 @@ class RenditionWriter:
             # r.chunks() streams from wherever the payload lives -- memory for
             # a thumbnail, the converter's output file for a PDF or an XKT --
             # so a large rendition is never held whole on the way out.
-            self.mf.put_stream(rend_uid, r.chunks(), tenant=tenant)
+            # A PDF goes out linearized ("fast web view"), so a viewer reading
+            # it by byte ranges draws page 1 from the first chunk. Best-effort:
+            # without qpdf, or if it fails, the PDF is written as produced.
+            lin = linearized(r)
+            try:
+                self.mf.put_stream(rend_uid, (lin or r).chunks(), tenant=tenant)
+            finally:
+                if lin is not None:
+                    lin.release()
             written.append(name)
             existing.add(name)
         return written
