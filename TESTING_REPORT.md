@@ -294,3 +294,25 @@ touch tenants. Recorded as a possible flake, not investigated.
 - `parse_request` trusts the route's pydantic model for `match` types: `match.extensions = 5` raises TypeError and `"pdf"` becomes `['.p','.d','.f']`. It cannot be reached today because the route is its only caller, but it should be checked if the function gets a second caller (jobs, folder_actions).
 - `model` in a prompt set has no length limit (10k-char ids are accepted and echoed in warnings).
 - `test_e2e_*.sh` exit 0 with "SKIP" when credentials are missing, so a CI runner would count them as passes.
+
+## Follow-up (2026-12-30): Host label validated before lower-casing
+
+Aligned with discussion_threaded_communication so every door behaves identically.
+`http_auth.extract_tenant` lower-cased the first Host label and THEN applied the
+tenant-name rule; `str.lower` folds some non-ASCII letters onto ASCII (KELVIN
+SIGN U+212A becomes `k`), so a label `\u212acme` resolved to tenant `kcme`. The
+raw label segment is now validated (`valid_tenant_name(raw)`, which refuses
+non-ASCII) and only the reserved-label check uses the lower-cased form. A real
+HTTP Host header is latin-1 decoded, so U+212A cannot arrive as that character
+over the wire; the fix makes the function correct for every caller anyway.
+
+Tests (`test_tenant_name_rule.py`): KELVIN SIGN, fullwidth, dotted capital I, long
+s, sharp s and accented labels (plain and `-iface`) are the default, not a
+tenant; a seeded fuzz over labels mixing ASCII with those letters against an
+oracle that validates the raw segment. Mutant M40b (validate the lower-cased
+label again); M40 re-pointed at the changed source line.
+
+### Deploy note
+
+- A Host label containing non-ASCII letters that lower-case to ASCII now resolves
+  to the default tenant instead of the folded name. No env key changed.

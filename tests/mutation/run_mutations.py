@@ -262,11 +262,17 @@ CASES = [
           F + "test_fuzz_extract_tenant_never_passes_an_unusable_name_through"),
          "unusable X-Tenant passed through verbatim again"),
     Case("M40", PKG + "http_auth.py",
-         "            return valid_tenant_name(first) or default\n",
+         "            return valid_tenant_name(raw) or default\n",
          "            return first\n",
          (T + "test_an_unusable_host_label_is_no_tenant",
           F + "test_fuzz_extract_tenant_never_passes_an_unusable_name_through"),
          "unusable Host label passed through"),
+    Case("M40b", PKG + "http_auth.py",
+         "            return valid_tenant_name(raw) or default\n",
+         "            return valid_tenant_name(first) or default\n",
+         (T + "test_a_non_ascii_host_label_is_no_tenant_even_if_it_lowercases_to_ascii",
+          T + "test_fuzz_host_label_is_validated_before_lower_casing"),
+         "Host label validated after lower-casing (KELVIN SIGN -> 'k')"),
     Case("M41", PKG + "api.py",
          '    tenant = extract_tenant(headers, headers.get("host", ""), config.tenant)\n'
          '    if not tenant:     # an X-Tenant that is not a tenant name: refused, never passed on\n'
