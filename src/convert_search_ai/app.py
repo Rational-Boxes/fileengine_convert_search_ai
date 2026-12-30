@@ -101,6 +101,11 @@ def build_app(config: Config | None = None, *, search: SearchService | None = No
             "kind": "auth_unavailable",
             "detail": "the session cannot be checked right now; retry shortly"})
 
+    # A 422 that echoes NaN/Infinity/deep nesting, or a lone-surrogate string,
+    # must stay a 4xx rather than crash into a 500 (request_safety docstring).
+    from . import request_safety
+    request_safety.install(app)
+
     # Capture the caller's IP into a request-scoped contextvar so per-user core
     # calls forward it (core audit source_addr). Trusted-proxy aware (§3): honors
     # FILEENGINE_TRUSTED_PROXIES exactly like the C++ bridges.

@@ -149,6 +149,144 @@ Also run with `FUZZ_ITERATIONS=1000` (45 s) and with `FUZZ_SEED` set to 1, 2 and
 5. **Prompt-set bounds accept NaN, Infinity and `1e400`.** The set is created (201) but is not valid JSON or JSONB, and every read of it then returns 500, so the set is poisoned. On Postgres the insert itself would likely fail; that was not verifiable here.
 6. **`chunk_markdown` is quadratic on a long single line.** `_split_oversized` does `line = line[limit:]` for every piece. A 12 MiB one-line text takes about 9 s (16 MB about 24 s), against about 5 ms for a linear walk. The single ingest worker waits behind it, and the degenerate-chunk filter runs only after chunking. This is the same shape as the `render_code_pdf` wrap fixed in 1.9.70.
 
+## Resolved (fix/hardening-findings)
+
+Branch `fix/hardening-findings` from `master` 395861e. Every strict xfail in
+`tests/test_fuzz_known_bugs.py` now passes and is an ordinary regression test (none
+deleted). The fuzz generators now include lone surrogates and NaN/Infinity by default
+(`FUZZ_INCLUDE_KNOWN_BUGS=0` leaves them out).
+
+| Bug | Priority | Fix |
+|---|---|---|
+| 6. quadratic `chunk_markdown` on a long line | P1 | `chunking.py` `_split_oversized`: walks an index and slices once per piece instead of `line = line[limit:]`. 12 MiB one-line text: about 9 s before, 0.06 s after. The output is identical: `tests/test_chunking_equivalence.py` runs a frozen copy of the old code against the new on the repo's Markdown files plus 60 generated documents (prose, tables, lists, code, run-on lines at exact multiples of the limit) at 5 target/overlap settings, and on exact boundary cases. |
+| 1. `/search` `limit`/`offset` = `1e400` -> 500 | P1 | `api.py` `search`: catches `OverflowError` as well. A non-integer `limit`/`offset` is now **422** (it was 400 for `"x"` and 500 for inf). The same fix is in `/internal/search`. |
+| 2. `/search` non-string `query` -> 500 | P1 | `api.py` (`/search`, `/internal/search`): returns 422 `query must be a string`. `guards.check_query` also raises `GuardError` on a non-string, for other callers. |
+| 3. lone surrogate in a JSON body -> 500 | P1 | New `request_safety.LoneSurrogateGuard` ASGI middleware. A JSON body that decodes to a lone surrogate gets 422 `json_invalid`, the same shape as FastAPI's other invalid-JSON errors. Bodies without a `\uD8xx`-`\uDFxx` escape skip the parse, and surrogate pairs are untouched. YAML can produce surrogates the same way (double-quoted `"\ud800"`), which gave a 500 at import and `PUT /slug/{slug}`. `promptsets._text`/`model` and `parse_import` now refuse them with a 400. |
+| 4. deep `schema` -> RecursionError 500 at `/v1/extract` | P1 | `headless/extract.py` `_check_schema`: an iterative depth check, `MAX_SCHEMA_DEPTH = 64` JSON levels (about 30 nested objects), runs before jsonschema, and `RecursionError` is caught as a fallback. Both give 400. |
+| 5. prompt-set bounds accept NaN/Infinity/1e400 | P1 | `headless/promptsets.py` `_number` refuses non-finite floats at create, save, import (YAML `.nan`/`.inf`, JSON `NaN`/`1e400`) and app publish. On read, `drop_non_finite_bounds` runs in both stores' revision reads (`promptset_store.py`) and drops a non-finite `minimum`/`maximum` (no bound) without writing to the store, so GET, list, revisions and export of a stored set return 200 instead of 500. Postgres `jsonb` rejects `NaN`/`Infinity` (checked against the dev PG). A Postgres-backed deployment therefore cannot hold such a record: its create was a 500 and is now a 400. The read repair matters for the memory store and for any record written outside `normalise`. |
+| cross-cutting: 422 handler echoing non-JSON-safe input | P1 | `request_safety.validation_error_handler`, installed in `app.build_app`. It keeps `{"detail": [...]}`, keeps `input` when it is short strict JSON, and otherwise replaces it with a truncated `repr`; `ctx` gets the same treatment. Examples that were 500 and are now 422: `/v1/research` `k: NaN` or `1e400`, `/v1/extract` `files: NaN`, a 3000-deep array to `/search`. |
+
+Also fixed: `tests/test_mcp_store.py` never dropped its `tenant_mcptest_*` schemas. The
+shared dev DB had collected hundreds of them. The fixture now drops its own schema. The
+old ones were left alone, since this run did not create them.
+
+New mutants (`tests/mutation/run_mutations.py`):
+
+| id | mutation | killed by |
+|---|---|---|
+| M28 | linear hard cut steps one short | test_chunking_equivalence |
+| M29 | linear hard cut drops a char at the seam | test_chunking_equivalence, test_chunking |
+| M30 | `/search` stops catching OverflowError | known_bugs infinite-number test |
+| M31 | `/search` non-string query check removed | known_bugs non-string-query test |
+| M32 | surrogate guard not installed | known_bugs surrogate test, request_safety |
+| M33 | 422 handler echoes the raw input | request_safety |
+| M34 | schema depth cap x100 (only the RecursionError fallback left) | request_safety `test_schema_depth_cap_is_enforced_at_the_limit` (added after it survived the first run) |
+| M35 | non-finite bound check removed | known_bugs, request_safety create + import |
+| M36 | memory store read repair removed | request_safety stored-record test |
+
+M28 was first `>` -> `>=` in the cut loop. That mutant was **equivalent**: a full last
+piece is emitted either way. It was replaced with a non-equivalent one.
+
+### Results after the fixes (2026-12-30)
+
+| Run | Result |
+|---|---|
+| `python3 -m pytest tests -q` (infra up, `CSAI_MEDIA_LIVE_PG=1`) | **1179 passed, 0 failed, 32 skipped** |
+| Fuzz, `FUZZ_ITERATIONS=1000`, seeds 20261230, 1, 7 (+ known_bugs) | 35/35 each |
+| Fuzz with `FUZZ_INCLUDE_KNOWN_BUGS=0` | 20/20 |
+| Mutation harness, all 36 | **36/36 killed**; `git diff -- src` clean afterwards |
+
+### Integration run (dev infra up: Postgres :5434, Redis :6379, LDAP :1389, MinIO :9000)
+
+Normal `.env`/conftest settings were used (`CSAI_PG_DATABASE=fileengine` on :5434), with
+uuid-named tenant schemas (`ps*`, `hl*`, `mj*`, `mcptest_*`). Every schema this run
+created was dropped. A before/after `pg_namespace` diff was empty for this repo's prefixes.
+
+| Suite | Result |
+|---|---|
+| test_promptset_store_live, test_headless_runs_live, test_mcp_store, test_media_jobs_live (`CSAI_MEDIA_LIVE_PG=1`), the `@live_db` tests in test_conversations / test_api_m3, test_ingest, test_db_failover | **50 passed** (included in the 1179) |
+| test_e2e_live, test_live_smoke, test_auth_coordination_live, test_m1_live (14) | skipped: the agent password is empty in `.env` (workers use the service token). They also need the core, which is stopped. |
+| test_media_publish_live (10) | skipped: needs `CSAI_MEDIA_LIVE_E2E=1` and the core (stopped), and it writes to the core |
+| test_mcp_e2e_live (4), test_onlyoffice_e2e (3) | skipped: opt-in, need an external MCP server or a Document Server |
+| test_linearize (1) | skipped: `qpdf` is not installed on the host |
+
+None of the remaining skips depend on MinIO; no suite here talks to S3 directly.
+
+### Deploy notes
+
+- `POST /search` and `/internal/search` return **422** instead of 400 for a
+  non-integer `limit`/`offset`, and 422 for a non-string `query`. A missing or empty
+  query is still a 400. The SPA and MCP send typed values, so neither should see this.
+  MCP's `csai_client` now maps 422 like 400 to BadRequest (mcp fix/hardening-findings,
+  decision 4).
+- Every JSON body containing a lone-surrogate escape is now refused with 422 at every route.
+- `/v1/extract` refuses schemas nested more than 64 JSON levels (400).
+- Prompt sets with NaN/Infinity bounds or lone-surrogate text are refused (400) at create,
+  save, import and app publish.
+- No env key or config default changed.
+
+### Resolved: decision 1, the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+` after lower-casing (the console's `TENANT_ID` rule, as
+webdav_bridge's `extractTenantFromHostname` applies it). It is never passed through.
+
+| Where | Fix |
+|---|---|
+| `tenant_access.py` | new `TENANT_NAME` / `valid_tenant_name` (ASCII only, `fullmatch`), shared verbatim with mcp, difference_service, folder_actions, share_service, bcf_services |
+| `http_auth.extract_tenant` | X-Tenant: only HTTP OWS trimmed, unusable -> `""` (was returned verbatim); Host label: unusable -> the default. Reserved labels unchanged |
+| `api._identity`, `routers/capabilities`, `routers/mcp_admin`, `routers/onlyoffice` | `""` -> **400 "invalid X-Tenant"**, before credentials are resolved |
+| `/chat` WebSocket | `?tenant=` goes through the rule too; unusable (query or X-Tenant) -> `{"type":"error","error":"invalid tenant"}`, close 4400 |
+| `/internal/documents/{uid}/text`, `/internal/search`, `/internal/documents/{uid}/media` | body `tenant` through the rule; unusable or non-string -> the existing 400 "user and tenant are required" |
+| `/ingest/reconcile?tenant=` | unusable -> 400; a case variant of the caller's own tenant is accepted (was 403) |
+| `schema.schema_name` | raises `ValueError` for an unusable non-empty name instead of folding bytes onto `_` (so `a-b`, `a.b`, `a b` no longer share `tenant_a_b`); lower-cases (`ACME` -> `tenant_acme`); empty -> `tenant_default` as before. This closes the schema-collision gap |
+| `db.connect_for_tenant` | computes the schema name before opening a connection (no leaked connection on refusal) |
+| `media_worker.run_once` | a tenant whose claim fails is logged and skipped, not allowed to starve every tenant after it |
+| `media_jobs.tenants_with_jobs` | skips (warning) a `tenant_*` schema whose suffix is not already a tenant name, rather than re-routing it to a different schema |
+| `ingest.sweep_erasures` | an unusable tenant on a pending erasure is logged and skipped (it was skipped silently) |
+
+Tests: `tests/test_tenant_name_rule.py` (98 cases), `test_schema.py` (the old
+"is sanitized" test now asserts refusal), three fuzz targets with an independent oracle
+(`valid_tenant_name`, `extract_tenant`, `schema_name`; out-of-range values: non-ASCII,
+KELVIN SIGN, NUL, newline, 5000 chars, wrong types, NaN). Mutants M37-M51.
+
+Results: `CSAI_MEDIA_LIVE_PG=1 python3 -m pytest tests -q` (infra up) **1281 passed,
+0 failed, 32 skipped** (same skips as above). Fuzz at `FUZZ_ITERATIONS=1000`, seeds
+20261230, 1, 99: 23/23 each. Mutation harness: **51/51 killed**. The two internal routes
+that share one line of code (text, search) are covered by tests but have no mutant of
+their own, because the harness needs a unique match.
+
+One run saw `test_extraction_events.py::test_a_written_entry_is_announced_without_values`
+fail inside the full suite; it passed alone and in two more full runs. It does not
+touch tenants. Recorded as a possible flake, not investigated.
+
+### Deploy notes (decision 1)
+
+- An `X-Tenant` that is not `[a-z0-9_]+` (after lower-casing) is now a **400** on every
+  csai HTTP route, and `/chat` closes with 4400. It used to be used verbatim. A
+  mixed-case X-Tenant now means the lower-case tenant.
+- `schema_name` refuses names it used to sanitise. A tenant whose id has a hyphen or
+  other byte (for example a legacy registry row like `filenginetest-drive`) can no longer
+  reach its old `tenant_filenginetest_drive` schema; events and erasures for it are logged
+  and skipped. Before deploying, check production for `tenant_*` schemas in the csai
+  database whose suffix is not a console-valid id, and for mixed-case schema names
+  (`tenant_ACME`), which the media worker now skips with a warning. No env key changed.
+
+### Decisions needed
+
+- None blocked a fix. One choice was made and can be reversed: a stored non-finite bound
+  is **dropped on read** (treated as no bound) rather than refused or clamped. NaN/±inf
+  had no usable meaning as a bound, and Postgres could not have stored one.
+
+### Still open
+
+- `parse_request` trusts the route's pydantic model for `match` types (unreachable today).
+- `model` in a prompt set has no length limit. A cap is easy to add, but its value is a
+  product choice, and a stored set over the cap would then fail on its next save.
+- `test_e2e_*.sh` exit 0 with "SKIP" when credentials are missing.
+- The core-backed live suites (above) are still not run: the core is stopped and the agent
+  password is empty.
+
 ## Remaining gaps / recommendations
 
 - None of the DB-backed or live suites ran (Postgres, Redis and LDAP were down). Re-run with the infra up, pointing CSAI_PG_DATABASE at a throwaway database, not the `.env`'s `fileengine`.
@@ -156,3 +294,28 @@ Also run with `FUZZ_ITERATIONS=1000` (45 s) and with `FUZZ_SEED` set to 1, 2 and
 - `parse_request` trusts the route's pydantic model for `match` types: `match.extensions = 5` raises TypeError and `"pdf"` becomes `['.p','.d','.f']`. It cannot be reached today because the route is its only caller, but it should be checked if the function gets a second caller (jobs, folder_actions).
 - `model` in a prompt set has no length limit (10k-char ids are accepted and echoed in warnings).
 - `test_e2e_*.sh` exit 0 with "SKIP" when credentials are missing, so a CI runner would count them as passes.
+
+## Follow-up (2026-12-30): Host label validated before lower-casing
+
+Aligned with discussion_threaded_communication so every door behaves identically.
+`http_auth.extract_tenant` lower-cased the first Host label and THEN applied the
+tenant-name rule; `str.lower` folds some non-ASCII letters onto ASCII (KELVIN
+SIGN U+212A becomes `k`), so a label `\u212acme` resolved to tenant `kcme`. The
+raw label segment is now validated (`valid_tenant_name(raw)`, which refuses
+non-ASCII) and only the reserved-label check uses the lower-cased form. A real
+HTTP Host header is latin-1 decoded, so U+212A cannot arrive as that character
+over the wire; the fix makes the function correct for every caller anyway.
+
+Tests (`test_tenant_name_rule.py`): KELVIN SIGN, fullwidth, dotted capital I, long
+s, sharp s and accented labels (plain and `-iface`) are the default, not a
+tenant; a seeded fuzz over labels mixing ASCII with those letters against an
+oracle that validates the raw segment. Mutant M40b (validate the lower-cased
+label again); M40 re-pointed at the changed source line.
+
+Results: full suite 1281 passed, 40 skipped (live/opt-in suites: agent credentials, core and external services are not available); tenant-rule and fuzz tests at FUZZ_ITERATIONS=1000,
+seeds 1 and 99: green; mutation harness **52/52 killed**.
+
+### Deploy note
+
+- A Host label containing non-ASCII letters that lower-case to ASCII now resolves
+  to the default tenant instead of the folded name. No env key changed.

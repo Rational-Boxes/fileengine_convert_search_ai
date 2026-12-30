@@ -216,6 +216,10 @@ class Ingestor:
                 self._ensure_tenant(tenant)
                 self._honour_erasure(tenant, item["uid"], item["erasure_id"])
                 done += 1
+            except ValueError as e:       # not a tenant name: no schema can hold it
+                log.warning("erasure sweep: skipping %s in %r: %s",
+                            item.get("erasure_id"), tenant, e)
+                continue
             except Exception:             # noqa: BLE001 — already logged; keep sweeping
                 continue
         return done

@@ -50,6 +50,8 @@ def _resolve(request: Request) -> Identity:
     config: Config = request.app.state.config
     headers = {k.lower(): v for k, v in request.headers.items()}
     tenant = extract_tenant(headers, headers.get("host", ""), config.tenant)
+    if not tenant:     # an X-Tenant that is not a tenant name: refused, never passed on
+        raise HTTPException(status_code=400, detail="invalid X-Tenant")
     ident = resolve_identity_or_none(headers.get("authorization", ""), tenant, config,
                              request.app.state.token_store,
                              getattr(request.app.state, "bridge_verifier", None))

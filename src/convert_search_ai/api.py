@@ -58,6 +58,7 @@ from .bridge_auth import AuthUnavailable
 from .http_auth import (GeneratedKeyPresented, extract_tenant, resolve_identity,
                         resolve_identity_or_none)
 from .ldap_auth import Identity, authenticate
+from .tenant_access import valid_tenant_name
 from .usage_record import attribute
 
 router = APIRouter()
@@ -91,6 +92,8 @@ def _identity(request: Request) -> Identity:
     config: Config = request.app.state.config
     headers = {k.lower(): v for k, v in request.headers.items()}
     tenant = extract_tenant(headers, headers.get("host", ""), config.tenant)
+    if not tenant:     # an X-Tenant that is not a tenant name: refused, never passed on
+        raise HTTPException(status_code=400, detail="invalid X-Tenant")
     try:
         ident = resolve_identity(headers.get("authorization", ""), tenant, config,
                                  request.app.state.token_store,
@@ -176,11 +179,15 @@ def search(request: Request, body: dict = Body(...), identity: Identity = Depend
     folders = body.get("folder_uids") or []
     if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
         raise HTTPException(status_code=400, detail="folder_uids must be a list of folder ids")
+    query = body.get("query", "")
+    if query is not None and not isinstance(query, str):
+        raise HTTPException(status_code=422, detail="query must be a string")
     try:
         offset = int(body.get("offset", 0) or 0)
         limit = int(body.get("limit", 20))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="limit and offset must be integers")
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: JSON 1e400 parses to inf, and int(inf) overflows.
+        raise HTTPException(status_code=422, detail="limit and offset must be integers")
     # The paging and scope keywords are passed only when used, so a search
     # service that predates them keeps working.
     extra = {}
@@ -190,11 +197,11 @@ def search(request: Request, body: dict = Body(...), identity: Identity = Depend
         extra["folder_uids"] = folders
     try:
         hits = request.app.state.search.search(
-            identity, body.get("query", ""), limit=limit, fuzzy=bool(body.get("fuzzy", True)),
+            identity, query, limit=limit, fuzzy=bool(body.get("fuzzy", True)),
             **extra)
     except GuardError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    out = {"query": (body.get("query") or "").strip(), "tenant": identity.tenant,
+    out = {"query": (query or "").strip(), "tenant": identity.tenant,
            "offset": offset,
            "hits": [{"file_uid": h.file_uid, "name": h.name, "snippet": h.snippet, "score": h.score}
                     for h in hits]}
@@ -260,7 +267,8 @@ def internal_document_text(file_uid: str, request: Request, body: dict = Body(de
     _require_internal(config, x_internal_auth)
 
     user = (body or {}).get("user") or ""
-    tenant = (body or {}).get("tenant") or ""
+    # The tenant-name rule: lower-cased, [a-z0-9_]+, else "" (refused below).
+    tenant = valid_tenant_name((body or {}).get("tenant") or "")
     roles = list((body or {}).get("roles") or [])
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
@@ -292,19 +300,26 @@ def internal_search(request: Request, body: dict = Body(default={}),
     _require_internal(config, x_internal_auth)
 
     user = (body or {}).get("user") or ""
-    tenant = (body or {}).get("tenant") or ""
+    # The tenant-name rule: lower-cased, [a-z0-9_]+, else "" (refused below).
+    tenant = valid_tenant_name((body or {}).get("tenant") or "")
     roles = list((body or {}).get("roles") or [])
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
     identity = Identity(user=user, roles=roles, tenant=tenant, authenticated=True)
+    query = (body or {}).get("query", "")
+    if query is not None and not isinstance(query, str):
+        raise HTTPException(status_code=422, detail="query must be a string")
+    try:
+        limit = int((body or {}).get("limit", 20))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status_code=422, detail="limit must be an integer")
     try:
         hits = request.app.state.search.search(
-            identity, (body or {}).get("query", ""),
-            limit=int((body or {}).get("limit", 20)),
+            identity, query, limit=limit,
             fuzzy=bool((body or {}).get("fuzzy", True)))
     except GuardError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"query": ((body or {}).get("query") or "").strip(), "tenant": tenant,
+    return {"query": (query or "").strip(), "tenant": tenant,
             "hits": [{"file_uid": h.file_uid, "name": h.name, "snippet": h.snippet,
                       "score": h.score} for h in hits]}
 
@@ -372,7 +387,16 @@ async def chat(ws: WebSocket) -> None:
     auth = headers.get("authorization", "")
     if not auth and ws.query_params.get("token"):
         auth = "Bearer " + ws.query_params["token"]
-    tenant = ws.query_params.get("tenant") or extract_tenant(headers, headers.get("host", ""), config.tenant)
+    # ``?tenant=`` (a browser cannot set headers on a WebSocket) obeys the same
+    # tenant-name rule as X-Tenant: unusable -> refused, never passed through.
+    raw_tenant = ws.query_params.get("tenant")
+    tenant = (valid_tenant_name(raw_tenant) if raw_tenant
+              else extract_tenant(headers, headers.get("host", ""), config.tenant))
+    if not tenant:
+        await ws.accept()
+        await ws.send_json({"type": "error", "error": "invalid tenant"})
+        await ws.close(code=4400)
+        return
 
     try:
         identity = await run_in_threadpool(
@@ -618,8 +642,12 @@ def ingest_reconcile(request: Request, tenant: str | None = Query(default=None),
     config = request.app.state.config
     if not _check_core(config):
         return JSONResponse(status_code=503, content={"error": "core not reachable"})
-    if tenant and tenant != ident.tenant:
-        raise HTTPException(status_code=403, detail="cannot reconcile another tenant")
+    if tenant:
+        named = valid_tenant_name(tenant)
+        if not named:
+            raise HTTPException(status_code=400, detail="invalid tenant")
+        if named != ident.tenant:
+            raise HTTPException(status_code=403, detail="cannot reconcile another tenant")
     from .reconcile import reconcile, sweep
     target = ident.tenant
     counts = (reconcile if mode == "full" else sweep)(config, target, max_files=max_files)
@@ -822,7 +850,7 @@ async def internal_republish_media(file_uid: str, request: Request, body: dict =
     if not getattr(config, "media_enabled", True):
         raise HTTPException(status_code=404, detail="media publishing is disabled")
     b = body or {}
-    user, tenant = b.get("user") or "", b.get("tenant") or ""
+    user, tenant = b.get("user") or "", valid_tenant_name(b.get("tenant") or "")
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
     identity = Identity(user=user, roles=list(b.get("roles") or []), tenant=tenant,

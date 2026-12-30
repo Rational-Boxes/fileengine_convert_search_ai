@@ -14,10 +14,11 @@ No new dependencies: ``random.Random`` only. Nothing here touches Postgres,
 Redis, LDAP, the core or any model endpoint — the routes run on the in-memory
 fakes of test_headless_routes / test_promptset_routes.
 
-Inputs known to crash the product today are NOT part of the random mix (they
-would make every run fail on a bug that is already pinned): each is pinned
-individually as a strict xfail in test_fuzz_known_bugs.py. Set
-FUZZ_INCLUDE_KNOWN_BUGS=1 to mix them back in, e.g. after a fix.
+Lone surrogates and NaN/Infinity used to crash the product and were kept out
+of the random mix while they were pinned as strict xfails in
+test_fuzz_known_bugs.py. Those bugs are fixed (fix/hardening-findings), so the
+inputs are now part of the default mix; FUZZ_INCLUDE_KNOWN_BUGS=0 leaves them
+out again, should a regression need bisecting.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ import pytest
 
 ITER = max(1, int(os.environ.get("FUZZ_ITERATIONS", "200")))
 SEED = int(os.environ.get("FUZZ_SEED", "20261230"))
-INCLUDE_KNOWN = os.environ.get("FUZZ_INCLUDE_KNOWN_BUGS") == "1"
+INCLUDE_KNOWN = os.environ.get("FUZZ_INCLUDE_KNOWN_BUGS", "1") != "0"
 
 
 def _iters(fraction: float = 1.0) -> int:
@@ -63,7 +64,7 @@ TRAVERSAL = ["../../etc/passwd", "/etc/passwd", "..\\..\\win.ini", "%2e%2e%2f%2e
              "....//....//", "a/../../b", "\\\\server\\share", "file:///etc/passwd"]
 ODD_STRINGS = ["", " ", "\t\n", "\x00", "a\x00b", "x" * 100_000, "\r\n\r\n",
                "*)(uid=*", "😀" * 50, " ", "null", "NaN"] + HOMOGLYPHS + TRAVERSAL
-# Lone surrogates crash several routes today (pinned in test_fuzz_known_bugs).
+# Lone surrogates used to crash several routes (now refused with a 422).
 SURROGATES = ["\ud800", "a\udfffb"]
 NUMBERS = [-1, 0, 1, 2 ** 31, 2 ** 63, 2 ** 64, -(2 ** 63) - 1, 1e308, -0.0, 0.5]
 NONFINITE = [float("nan"), float("inf"), float("-inf")]
@@ -310,7 +311,7 @@ def test_fuzz_extract_windows_cover_the_text_within_size():
 def test_fuzz_guards_caps_hold_for_out_of_range_numbers():
     """cap_limit/cap_k: a result in [1, max] (or >= 1 when uncapped) for any
     integer; non-integers raise ValueError/TypeError/OverflowError (the /search
-    route turns two of those into 400 — see test_fuzz_known_bugs for the third).
+    route turns all three into 422)
     cap_text_bytes: never more than max bytes, always valid UTF-8, a prefix."""
     from convert_search_ai import guards
     r = _rng("guards")
@@ -353,11 +354,6 @@ def test_fuzz_check_query():
         except GuardError:
             s = q.strip() if isinstance(q, str) else ""
             assert not s or (cap and len(s) > cap) or not isinstance(q, str), _where(i, case)
-            continue
-        except AttributeError:
-            # A truthy non-string (list/dict/number) has no .strip(): reaches
-            # the /search route as a 500 — pinned in test_fuzz_known_bugs.
-            assert not isinstance(q, str) and q, _where(i, case)
             continue
         assert isinstance(q, str) and out == q.strip() and out, _where(i, case)
         assert not cap or len(out) <= cap, _where(i, case)
@@ -683,6 +679,72 @@ def test_fuzz_scope_claims_never_confers_a_reserved_role_or_another_tenant():
         assert user == claims["sub"], _where(i, case)
         assert not any(is_reserved_role_name(x) for x in roles), _where(i, case)
         assert set(roles) <= set(roles_map[active]), "a role from elsewhere " + _where(i, case)
+
+
+def _tenant_name_oracle(value) -> bool:
+    """Decision 1, written independently of tenant_access.valid_tenant_name: an
+    ASCII string whose lower-case form is one or more of [a-z0-9_]."""
+    return (isinstance(value, str) and len(value) > 0 and value.isascii()
+            and all(c in "abcdefghijklmnopqrstuvwxyz0123456789_" for c in value.lower()))
+
+
+def _tenantish(r: random.Random):
+    alphabet = "abcXYZ019_-.,= +\\\x00\n\t\u00e9\u212a\u0130\u0430K*;\"'"
+    pick = r.random()
+    if pick < 0.5:
+        return "".join(r.choice(alphabet) for _ in range(r.randint(0, 12)))
+    if pick < 0.7:
+        return rand_text(r, 30)
+    return r.choice(WRONG_TYPES + NUMBERS + NONFINITE + ODD_STRINGS + HOMOGLYPHS
+                    + ["acme\n", "ACME", "a" * 5000, "a-b", "a.b", "a b"])
+
+
+def test_fuzz_valid_tenant_name_matches_the_oracle():
+    from convert_search_ai.tenant_access import valid_tenant_name
+    r = _rng("tenant_access.valid_tenant_name")
+    for i in range(_iters()):
+        value = _tenantish(r)
+        out = valid_tenant_name(value)
+        assert out == (value.lower() if _tenant_name_oracle(value) else ""), _where(i, value)
+
+
+def test_fuzz_extract_tenant_never_passes_an_unusable_name_through(monkeypatch):
+    from convert_search_ai import http_auth
+    monkeypatch.delenv("LOGIN_SUBDOMAIN", raising=False)
+    reserved = {"www", "api", "localhost", "login"}
+    r = _rng("http_auth.extract_tenant")
+    for i in range(_iters()):
+        junk = _tenantish(r)
+        junk = junk if isinstance(junk, str) else str(junk)
+        headers = {"x-tenant": junk} if r.random() < 0.5 else {}
+        host = r.choice([f"{junk}.example.com", f"{junk}-drive.example.com", "x.y.z",
+                         "localhost:8092", f"{junk}.example.com:{r.choice([0, -1, 2**64])}"])
+        out = http_auth.extract_tenant(headers, host, "default")
+        case = (headers, host)
+        assert out in ("", "default") or (_tenant_name_oracle(out) and out == out.lower()
+                                          and out not in reserved), _where(i, case)
+        explicit = junk.strip(" \t")
+        if headers and explicit and explicit.lower() not in reserved:
+            # an explicit pin: the lower-cased name, or refused -- never the raw value
+            assert out == (explicit.lower() if _tenant_name_oracle(explicit) else ""), _where(i, case)
+
+
+def test_fuzz_schema_name_is_a_tenant_name_or_refused():
+    from convert_search_ai.schema import schema_name
+    r = _rng("schema.schema_name")
+    for i in range(_iters()):
+        value = _tenantish(r)
+        stripped = value.strip(" \t") if isinstance(value, str) else value
+        try:
+            out = schema_name(value)
+        except ValueError:
+            assert stripped and not _tenant_name_oracle(stripped), "refused a good name " + _where(i, value)
+            continue
+        if not stripped:
+            assert out == "tenant_default", _where(i, value)
+        else:
+            assert _tenant_name_oracle(stripped), "accepted a bad name " + _where(i, value)
+            assert out == "tenant_" + stripped.lower(), _where(i, value)
 
 
 def test_fuzz_ldap_filter_escaping_leaves_no_filter_syntax():

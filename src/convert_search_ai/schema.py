@@ -27,22 +27,28 @@ database level — see ``migrations/0001_baseline.sql``. The per-tenant tables a
 provisioned on demand by code (``ensure_tenant_schema``), exactly as the core
 provisions a tenant schema rather than via a static migration.
 """
-import re
-
-# Anything outside [A-Za-z0-9_] becomes '_' — a superset of the core's
-# '-'/'.'/space replacement, so the schema name is always a safe identifier.
-_UNSAFE = re.compile(r"[^A-Za-z0-9_]")
+from .tenant_access import valid_tenant_name
 
 
 def schema_name(tenant: str) -> str:
-    """The tenant's schema: ``tenant_<sanitized-tenant>``.
+    """The tenant's schema: ``tenant_<tenant>``.
 
     Empty/unset → ``tenant_default`` (avoids the reserved word ``default``),
-    matching the core's ``get_schema_prefix``."""
-    t = (tenant or "").strip()
+    matching the core's ``get_schema_prefix``.
+
+    Any other name must be a tenant name (``tenant_access.valid_tenant_name``:
+    lower-cased, ``[a-z0-9_]+``), or this raises ``ValueError``. It used to map
+    every other byte to ``_``, so distinct strings (``a-b``, ``a.b``, ``a b``)
+    shared ONE schema; the doors now refuse such names, and a name that gets
+    here anyway (a legacy registry row, a hostile event) is refused rather than
+    folded into somebody else's schema."""
+    t = (tenant or "").strip(" \t") if isinstance(tenant, str) or tenant is None else tenant
     if not t:
         return "tenant_default"
-    return "tenant_" + _UNSAFE.sub("_", t)
+    name = valid_tenant_name(t)
+    if not name:
+        raise ValueError(f"not a tenant name: {t!r}")
+    return "tenant_" + name
 
 
 # Idempotent DDL for one tenant's tables, parameterized by schema name. Kept as

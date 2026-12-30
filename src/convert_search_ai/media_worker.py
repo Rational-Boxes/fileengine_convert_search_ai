@@ -116,7 +116,13 @@ class MediaWorker:
             except Exception:
                 log.exception("stale-job recovery failed for %s", tenant)
         for tenant in tenants:
-            job = self.jobs.claim(tenant)
+            # One tenant whose claim fails (an unusable legacy schema name, a
+            # broken table) must not stop every tenant after it from running.
+            try:
+                job = self.jobs.claim(tenant)
+            except Exception:
+                log.exception("media job claim failed for %s", tenant)
+                continue
             if job is not None:
                 self.process(tenant, job)
                 return True

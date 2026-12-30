@@ -29,6 +29,8 @@ import threading
 import uuid
 from typing import List, Optional
 
+from .promptsets import drop_non_finite_bounds
+
 _SET_COLS = ("id", "slug", "name", "description", "status", "managed", "locked",
              "replaced_by", "current_revision", "created_by", "created_at", "updated_at")
 _REV_COLS = ("set_id", "revision", "body", "hash", "state", "managed_by", "created_by",
@@ -66,6 +68,7 @@ class PromptSetStore:
         d = dict(zip(_REV_COLS, row))
         if isinstance(d["body"], str):
             d["body"] = json.loads(d["body"])
+        drop_non_finite_bounds(d["body"])
         return d
 
     # ------------------------------------------------------------------ reads
@@ -225,7 +228,11 @@ class MemoryPromptSetStore:
 
     def get_revision(self, tenant, set_id, revision):
         r = self._t(tenant)[1].get((set_id, int(revision)))
-        return copy.deepcopy(r) if r else None
+        if not r:
+            return None
+        r = copy.deepcopy(r)
+        drop_non_finite_bounds(r.get("body"))
+        return r
 
     def list_revisions(self, tenant, set_id):
         _, revs = self._t(tenant)
