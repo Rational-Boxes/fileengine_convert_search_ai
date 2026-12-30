@@ -217,13 +217,60 @@ None of the remaining skips depend on MinIO; no suite here talks to S3 directly.
 - `POST /search` and `/internal/search` return **422** instead of 400 for a
   non-integer `limit`/`offset`, and 422 for a non-string `query`. A missing or empty
   query is still a 400. The SPA and MCP send typed values, so neither should see this.
-  MCP's `csai_client` maps only 400 to BadRequest, so a 422 would surface there as a
-  RuntimeError.
+  MCP's `csai_client` now maps 422 like 400 to BadRequest (mcp fix/hardening-findings,
+  decision 4).
 - Every JSON body containing a lone-surrogate escape is now refused with 422 at every route.
 - `/v1/extract` refuses schemas nested more than 64 JSON levels (400).
 - Prompt sets with NaN/Infinity bounds or lone-surrogate text are refused (400) at create,
   save, import and app publish.
 - No env key or config default changed.
+
+### Resolved: decision 1, the tenant name rule (2026-12-30)
+
+The user's decision: a tenant name taken from a request is a tenant only if it fully
+matches `[a-z0-9_]+` after lower-casing (the console's `TENANT_ID` rule, as
+webdav_bridge's `extractTenantFromHostname` applies it). It is never passed through.
+
+| Where | Fix |
+|---|---|
+| `tenant_access.py` | new `TENANT_NAME` / `valid_tenant_name` (ASCII only, `fullmatch`), shared verbatim with mcp, difference_service, folder_actions, share_service, bcf_services |
+| `http_auth.extract_tenant` | X-Tenant: only HTTP OWS trimmed, unusable -> `""` (was returned verbatim); Host label: unusable -> the default. Reserved labels unchanged |
+| `api._identity`, `routers/capabilities`, `routers/mcp_admin`, `routers/onlyoffice` | `""` -> **400 "invalid X-Tenant"**, before credentials are resolved |
+| `/chat` WebSocket | `?tenant=` goes through the rule too; unusable (query or X-Tenant) -> `{"type":"error","error":"invalid tenant"}`, close 4400 |
+| `/internal/documents/{uid}/text`, `/internal/search`, `/internal/documents/{uid}/media` | body `tenant` through the rule; unusable or non-string -> the existing 400 "user and tenant are required" |
+| `/ingest/reconcile?tenant=` | unusable -> 400; a case variant of the caller's own tenant is accepted (was 403) |
+| `schema.schema_name` | raises `ValueError` for an unusable non-empty name instead of folding bytes onto `_` (so `a-b`, `a.b`, `a b` no longer share `tenant_a_b`); lower-cases (`ACME` -> `tenant_acme`); empty -> `tenant_default` as before. This closes the schema-collision gap |
+| `db.connect_for_tenant` | computes the schema name before opening a connection (no leaked connection on refusal) |
+| `media_worker.run_once` | a tenant whose claim fails is logged and skipped, not allowed to starve every tenant after it |
+| `media_jobs.tenants_with_jobs` | skips (warning) a `tenant_*` schema whose suffix is not already a tenant name, rather than re-routing it to a different schema |
+| `ingest.sweep_erasures` | an unusable tenant on a pending erasure is logged and skipped (it was skipped silently) |
+
+Tests: `tests/test_tenant_name_rule.py` (98 cases), `test_schema.py` (the old
+"is sanitized" test now asserts refusal), three fuzz targets with an independent oracle
+(`valid_tenant_name`, `extract_tenant`, `schema_name`; out-of-range values: non-ASCII,
+KELVIN SIGN, NUL, newline, 5000 chars, wrong types, NaN). Mutants M37-M51.
+
+Results: `CSAI_MEDIA_LIVE_PG=1 python3 -m pytest tests -q` (infra up) **1281 passed,
+0 failed, 32 skipped** (same skips as above). Fuzz at `FUZZ_ITERATIONS=1000`, seeds
+20261230, 1, 99: 23/23 each. Mutation harness: **51/51 killed**. The two internal routes
+that share one line of code (text, search) are covered by tests but have no mutant of
+their own, because the harness needs a unique match.
+
+One run saw `test_extraction_events.py::test_a_written_entry_is_announced_without_values`
+fail inside the full suite; it passed alone and in two more full runs. It does not
+touch tenants. Recorded as a possible flake, not investigated.
+
+### Deploy notes (decision 1)
+
+- An `X-Tenant` that is not `[a-z0-9_]+` (after lower-casing) is now a **400** on every
+  csai HTTP route, and `/chat` closes with 4400. It used to be used verbatim. A
+  mixed-case X-Tenant now means the lower-case tenant.
+- `schema_name` refuses names it used to sanitise. A tenant whose id has a hyphen or
+  other byte (for example a legacy registry row like `filenginetest-drive`) can no longer
+  reach its old `tenant_filenginetest_drive` schema; events and erasures for it are logged
+  and skipped. Before deploying, check production for `tenant_*` schemas in the csai
+  database whose suffix is not a console-valid id, and for mixed-case schema names
+  (`tenant_ACME`), which the media worker now skips with a warning. No env key changed.
 
 ### Decisions needed
 
