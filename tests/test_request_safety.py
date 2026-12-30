@@ -154,6 +154,35 @@ def test_a_moderately_nested_schema_is_still_accepted():
     assert req.schema["properties"]["a"]
 
 
+def _schema_of_depth(levels: int) -> dict:
+    """An object schema whose JSON nesting depth is exactly ``levels`` (odd)."""
+    leaf = {"type": "string"}
+    cur = leaf
+    depth = 1
+    while depth + 2 <= levels - 2:
+        cur = {"type": "object", "properties": {"a": cur}}
+        depth += 2
+    return {"type": "object", "properties": {"a": cur}}
+
+
+def test_schema_depth_cap_is_enforced_at_the_limit():
+    """The cap itself refuses, not only the RecursionError fallback: one level
+    past MAX_SCHEMA_DEPTH is far too shallow to overflow jsonschema."""
+    from convert_search_ai.headless.extract import (MAX_SCHEMA_DEPTH, ExtractRequestError,
+                                                    _depth, parse_request)
+
+    class Cfg:
+        headless_max_input_chars = 10 ** 7
+
+    ok = _schema_of_depth(MAX_SCHEMA_DEPTH - 1)
+    assert _depth(ok) <= MAX_SCHEMA_DEPTH
+    parse_request({"files": ["d1"], "schema": ok}, Cfg())
+    too = {"type": "object", "properties": {"a": _schema_of_depth(MAX_SCHEMA_DEPTH - 1)}}
+    assert _depth(too) > MAX_SCHEMA_DEPTH
+    with pytest.raises(ExtractRequestError, match="nested more than"):
+        parse_request({"files": ["d1"], "schema": too}, Cfg())
+
+
 def test_schema_depth_bound_is_exact():
     from convert_search_ai.headless.extract import MAX_SCHEMA_DEPTH, _depth
     nest = {}

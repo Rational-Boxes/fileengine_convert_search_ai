@@ -149,6 +149,97 @@ Also run with `FUZZ_ITERATIONS=1000` (45 s) and with `FUZZ_SEED` set to 1, 2 and
 5. **Prompt-set bounds accept NaN, Infinity and `1e400`.** The set is created (201) but is not valid JSON or JSONB, and every read of it then returns 500, so the set is poisoned. On Postgres the insert itself would likely fail; that was not verifiable here.
 6. **`chunk_markdown` is quadratic on a long single line.** `_split_oversized` does `line = line[limit:]` for every piece. A 12 MiB one-line text takes about 9 s (16 MB about 24 s), against about 5 ms for a linear walk. The single ingest worker waits behind it, and the degenerate-chunk filter runs only after chunking. This is the same shape as the `render_code_pdf` wrap fixed in 1.9.70.
 
+## Resolved (fix/hardening-findings)
+
+Branch `fix/hardening-findings` from `master` 395861e. Every strict xfail in
+`tests/test_fuzz_known_bugs.py` now passes and is an ordinary regression test (none
+deleted). The fuzz generators now include lone surrogates and NaN/Infinity by default
+(`FUZZ_INCLUDE_KNOWN_BUGS=0` leaves them out).
+
+| Bug | Priority | Fix |
+|---|---|---|
+| 6. quadratic `chunk_markdown` on a long line | P1 | `chunking.py` `_split_oversized`: walks an index and slices once per piece instead of `line = line[limit:]`. 12 MiB one-line text: about 9 s before, 0.06 s after. The output is identical: `tests/test_chunking_equivalence.py` runs a frozen copy of the old code against the new on the repo's Markdown files plus 60 generated documents (prose, tables, lists, code, run-on lines at exact multiples of the limit) at 5 target/overlap settings, and on exact boundary cases. |
+| 1. `/search` `limit`/`offset` = `1e400` -> 500 | P1 | `api.py` `search`: catches `OverflowError` as well. A non-integer `limit`/`offset` is now **422** (it was 400 for `"x"` and 500 for inf). The same fix is in `/internal/search`. |
+| 2. `/search` non-string `query` -> 500 | P1 | `api.py` (`/search`, `/internal/search`): returns 422 `query must be a string`. `guards.check_query` also raises `GuardError` on a non-string, for other callers. |
+| 3. lone surrogate in a JSON body -> 500 | P1 | New `request_safety.LoneSurrogateGuard` ASGI middleware. A JSON body that decodes to a lone surrogate gets 422 `json_invalid`, the same shape as FastAPI's other invalid-JSON errors. Bodies without a `\uD8xx`-`\uDFxx` escape skip the parse, and surrogate pairs are untouched. YAML can produce surrogates the same way (double-quoted `"\ud800"`), which gave a 500 at import and `PUT /slug/{slug}`. `promptsets._text`/`model` and `parse_import` now refuse them with a 400. |
+| 4. deep `schema` -> RecursionError 500 at `/v1/extract` | P1 | `headless/extract.py` `_check_schema`: an iterative depth check, `MAX_SCHEMA_DEPTH = 64` JSON levels (about 30 nested objects), runs before jsonschema, and `RecursionError` is caught as a fallback. Both give 400. |
+| 5. prompt-set bounds accept NaN/Infinity/1e400 | P1 | `headless/promptsets.py` `_number` refuses non-finite floats at create, save, import (YAML `.nan`/`.inf`, JSON `NaN`/`1e400`) and app publish. On read, `drop_non_finite_bounds` runs in both stores' revision reads (`promptset_store.py`) and drops a non-finite `minimum`/`maximum` (no bound) without writing to the store, so GET, list, revisions and export of a stored set return 200 instead of 500. Postgres `jsonb` rejects `NaN`/`Infinity` (checked against the dev PG). A Postgres-backed deployment therefore cannot hold such a record: its create was a 500 and is now a 400. The read repair matters for the memory store and for any record written outside `normalise`. |
+| cross-cutting: 422 handler echoing non-JSON-safe input | P1 | `request_safety.validation_error_handler`, installed in `app.build_app`. It keeps `{"detail": [...]}`, keeps `input` when it is short strict JSON, and otherwise replaces it with a truncated `repr`; `ctx` gets the same treatment. Examples that were 500 and are now 422: `/v1/research` `k: NaN` or `1e400`, `/v1/extract` `files: NaN`, a 3000-deep array to `/search`. |
+
+Also fixed: `tests/test_mcp_store.py` never dropped its `tenant_mcptest_*` schemas. The
+shared dev DB had collected hundreds of them. The fixture now drops its own schema. The
+old ones were left alone, since this run did not create them.
+
+New mutants (`tests/mutation/run_mutations.py`):
+
+| id | mutation | killed by |
+|---|---|---|
+| M28 | linear hard cut steps one short | test_chunking_equivalence |
+| M29 | linear hard cut drops a char at the seam | test_chunking_equivalence, test_chunking |
+| M30 | `/search` stops catching OverflowError | known_bugs infinite-number test |
+| M31 | `/search` non-string query check removed | known_bugs non-string-query test |
+| M32 | surrogate guard not installed | known_bugs surrogate test, request_safety |
+| M33 | 422 handler echoes the raw input | request_safety |
+| M34 | schema depth cap x100 (only the RecursionError fallback left) | request_safety `test_schema_depth_cap_is_enforced_at_the_limit` (added after it survived the first run) |
+| M35 | non-finite bound check removed | known_bugs, request_safety create + import |
+| M36 | memory store read repair removed | request_safety stored-record test |
+
+M28 was first `>` -> `>=` in the cut loop. That mutant was **equivalent**: a full last
+piece is emitted either way. It was replaced with a non-equivalent one.
+
+### Results after the fixes (2026-12-30)
+
+| Run | Result |
+|---|---|
+| `python3 -m pytest tests -q` (infra up, `CSAI_MEDIA_LIVE_PG=1`) | **1179 passed, 0 failed, 32 skipped** |
+| Fuzz, `FUZZ_ITERATIONS=1000`, seeds 20261230, 1, 7 (+ known_bugs) | 35/35 each |
+| Fuzz with `FUZZ_INCLUDE_KNOWN_BUGS=0` | 20/20 |
+| Mutation harness, all 36 | **36/36 killed**; `git diff -- src` clean afterwards |
+
+### Integration run (dev infra up: Postgres :5434, Redis :6379, LDAP :1389, MinIO :9000)
+
+Normal `.env`/conftest settings were used (`CSAI_PG_DATABASE=fileengine` on :5434), with
+uuid-named tenant schemas (`ps*`, `hl*`, `mj*`, `mcptest_*`). Every schema this run
+created was dropped. A before/after `pg_namespace` diff was empty for this repo's prefixes.
+
+| Suite | Result |
+|---|---|
+| test_promptset_store_live, test_headless_runs_live, test_mcp_store, test_media_jobs_live (`CSAI_MEDIA_LIVE_PG=1`), the `@live_db` tests in test_conversations / test_api_m3, test_ingest, test_db_failover | **50 passed** (included in the 1179) |
+| test_e2e_live, test_live_smoke, test_auth_coordination_live, test_m1_live (14) | skipped: the agent password is empty in `.env` (workers use the service token). They also need the core, which is stopped. |
+| test_media_publish_live (10) | skipped: needs `CSAI_MEDIA_LIVE_E2E=1` and the core (stopped), and it writes to the core |
+| test_mcp_e2e_live (4), test_onlyoffice_e2e (3) | skipped: opt-in, need an external MCP server or a Document Server |
+| test_linearize (1) | skipped: `qpdf` is not installed on the host |
+
+None of the remaining skips depend on MinIO; no suite here talks to S3 directly.
+
+### Deploy notes
+
+- `POST /search` and `/internal/search` return **422** instead of 400 for a
+  non-integer `limit`/`offset`, and 422 for a non-string `query`. A missing or empty
+  query is still a 400. The SPA and MCP send typed values, so neither should see this.
+  MCP's `csai_client` maps only 400 to BadRequest, so a 422 would surface there as a
+  RuntimeError.
+- Every JSON body containing a lone-surrogate escape is now refused with 422 at every route.
+- `/v1/extract` refuses schemas nested more than 64 JSON levels (400).
+- Prompt sets with NaN/Infinity bounds or lone-surrogate text are refused (400) at create,
+  save, import and app publish.
+- No env key or config default changed.
+
+### Decisions needed
+
+- None blocked a fix. One choice was made and can be reversed: a stored non-finite bound
+  is **dropped on read** (treated as no bound) rather than refused or clamped. NaN/±inf
+  had no usable meaning as a bound, and Postgres could not have stored one.
+
+### Still open
+
+- `parse_request` trusts the route's pydantic model for `match` types (unreachable today).
+- `model` in a prompt set has no length limit. A cap is easy to add, but its value is a
+  product choice, and a stored set over the cap would then fail on its next save.
+- `test_e2e_*.sh` exit 0 with "SKIP" when credentials are missing.
+- The core-backed live suites (above) are still not run: the core is stopped and the agent
+  password is empty.
+
 ## Remaining gaps / recommendations
 
 - None of the DB-backed or live suites ran (Postgres, Redis and LDAP were down). Re-run with the infra up, pointing CSAI_PG_DATABASE at a throwaway database, not the `.env`'s `fileengine`.

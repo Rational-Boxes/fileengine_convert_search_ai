@@ -33,8 +33,16 @@ def store():
 
 @pytest.fixture
 def tenant():
-    # A throwaway tenant schema per run so tests don't collide.
-    return "mcptest_" + uuid.uuid4().hex[:8]
+    # A throwaway tenant schema per run so tests don't collide. Dropped
+    # afterwards: these used to be left behind in the shared dev database
+    # (hundreds of tenant_mcptest_* schemas had accumulated).
+    t = "mcptest_" + uuid.uuid4().hex[:8]
+    yield t
+    from convert_search_ai.db import connect
+    from convert_search_ai.schema import schema_name
+    with connect(Config()) as conn, conn.cursor() as cur:
+        cur.execute(f'DROP SCHEMA IF EXISTS "{schema_name(t)}" CASCADE')
+        conn.commit()
 
 
 def test_create_list_get_update_delete(store, tenant):
