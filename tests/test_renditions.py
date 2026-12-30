@@ -152,7 +152,9 @@ def test_the_scan_finds_the_known_producers():
 
 def test_every_emitted_fmt_round_trips_through_the_parser():
     from convert_search_ai.renditions import parse_rendition_name, rendition_name
-    for fmt in sorted(_emitted_fmts()):
+    fmts = sorted(_emitted_fmts())
+    assert len(fmts) >= 6, fmts             # an empty scan passed vacuously
+    for fmt in fmts:
         name = rendition_name("20261003_101010.123", fmt, "bin")
         parsed = parse_rendition_name(name)
         assert parsed is not None and parsed[1] == fmt, (

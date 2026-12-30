@@ -46,6 +46,8 @@ def row(**kw):
 # --- reason 1: the run did not finish ---------------------------------------
 def test_every_unfinished_status_is_retried():
     reg = PluginRegistry([TextPlugin()])
+    # Hardening: an empty RETRY_STATUSES made this pass vacuously.
+    assert {"pending", "converting", "index_failed", "error"} <= set(RETRY_STATUSES)
     for status in RETRY_STATUSES:
         assert needs_conversion(row(status=status), reg) == status
 

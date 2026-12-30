@@ -260,14 +260,23 @@ def test_a_failed_index_is_retried_and_can_succeed():
 def test_a_document_with_no_text_stays_converted_and_is_not_retried():
     """"converted" is still the right terminal state for an image: there is
     nothing to embed, and re-converting it on every sweep would be waste."""
+    # Hardening: this used to feed "photo.bin" through the DEFAULT registry, which
+    # answers "unsupported" — and every assertion sat behind
+    # `if first.status == "converted"`, so the test measured nothing. A plugin
+    # that renders a thumbnail but extracts no text is the real image case.
     mf = FakeMF()
-    mf.add_file("f1", "photo.bin", content=b"\x00\x01\x02", version="v1")
+    mf.add_file("f1", "photo.png", content=b"\x89PNG\r\n\x1a\n", version="v1")
     store = FakeStore()
     idx = _BoomIndexer()
-    p = ConversionPipeline(mf=mf, store=store, indexer=idx)
+    p = ConversionPipeline(mf=mf, store=store, indexer=idx,
+                           registry=PluginRegistry([_rendition_plugin(
+                               "thumbnail", "png", "image/png", markdown=None)]))
 
     first = p.convert("f1", "default")
-    assert first.status in ("converted", "unsupported")
-    if first.status == "converted":
-        assert idx.calls == 0                   # never attempted: no markdown
-        assert p.convert("f1", "default").status == "skipped"
+    assert first.status == "converted"
+    assert first.has_markdown is False
+    assert idx.calls == 0                       # never attempted: no markdown
+    assert store.docs[("default", "f1")].status == "converted"
+    again = p.convert("f1", "default")
+    assert again.status == "skipped" and again.detail == "up-to-date"
+    assert idx.calls == 0

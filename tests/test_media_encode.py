@@ -69,6 +69,7 @@ def landscape(tmp_path):
 
 def test_every_profile_maps_to_a_rendition_fmt_the_pruner_knows():
     from convert_search_ai.renditions import parse_rendition_name, rendition_name
+    assert len(me.PROFILE_OUTPUT) >= 3, me.PROFILE_OUTPUT   # an empty map passed vacuously
     for profile, (fmt, ext, _mime) in me.PROFILE_OUTPUT.items():
         name = rendition_name("20261003_101010.123", fmt, ext)
         parsed = parse_rendition_name(name)
