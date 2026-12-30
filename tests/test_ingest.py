@@ -52,19 +52,34 @@ class FakeSource:
         pass
 
 
+class RecordingEmitter:
+    def __init__(self):
+        self.emitted = []
+
+    def emit_conversion(self, event, outcome):
+        self.emitted.append((event.get("file_uid"), outcome.status))
+
+
 def _ingestor(batch=None):
+    """Hermetic: tenant provisioning is pre-marked done and the conversion
+    events are captured. (Hardening: these tests used to provision schemas
+    "default"/"t2" in whatever CSAI_PG_* named — the shared dev DB — and so were
+    gated @live_db; and test_run_once_acks_every_message passed with the DB DOWN
+    only because the provisioning error was swallowed and the event acked.)"""
     pipe = RecordingPipeline()
     store = FakeStore()
     src = FakeSource(batch or [])
-    return Ingestor(Config(), pipe, store, src), pipe, store, src
+    ing = Ingestor(Config(), pipe, store, src, emitter=RecordingEmitter())
+    ing._provisioned.update({"default", "t2"})
+    return ing, pipe, store, src
 
 
-@live_db  # convert path connects to Postgres (CSAI_PG_*)
 def test_file_created_and_updated_trigger_convert():
     ing, pipe, _, _ = _ingestor()
     ing.handle({"type": "file.created", "file_uid": "a", "tenant": "default"})
     ing.handle({"type": "file.updated", "file_uid": "b", "tenant": "t2"})
     assert pipe.converted == [("a", "default"), ("b", "t2")]
+    assert ing.emitter.emitted == [("a", "converted"), ("b", "converted")]
 
 
 def test_rendition_events_are_ignored():
@@ -73,7 +88,6 @@ def test_rendition_events_are_ignored():
     assert pipe.converted == []
 
 
-@live_db  # delete path drops document rows in Postgres (CSAI_PG_*)
 def test_delete_drops_document_rows():
     ing, pipe, store, _ = _ingestor()
     ing.handle({"type": "file.deleted", "file_uid": "x", "tenant": "default"})
@@ -95,6 +109,9 @@ def test_run_once_acks_every_message():
     n = ing.run_once()
     assert n == 2
     assert src.acked == ["1-0", "2-0"]
+    # ...and both were actually HANDLED, not acked after an error.
+    assert pipe.converted == [("a", "default")]
+    assert store.deleted == [("default", "b")]
 
 
 def test_bad_event_is_acked_and_does_not_stall():

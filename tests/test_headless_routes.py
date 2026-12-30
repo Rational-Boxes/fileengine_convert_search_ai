@@ -128,6 +128,24 @@ def env():
         def put(self, *a):
             return True
     app.state.headless_cache = NoCache()
+
+    class NoSearch:
+        """Hardening: /search used to fall through to the REAL SearchService, so
+        the rate-limit test opened a connection to whatever CSAI_PG_* named (the
+        shared dev DB) and failed outright when it was down."""
+        def __init__(self):
+            self.asked = []
+
+        def search(self, identity, query, **kw):
+            self.asked.append(query)
+            return []
+    app.state.search = NoSearch()
+    # Hardening: without this the extraction events went to a REAL Redis
+    # (config.redis_host, fileengine:events) — refused here only because the
+    # dev Redis wants a password the test config lacks. Captured instead.
+    from convert_search_ai.headless.events import ExtractionEvents
+    app.state.published_events = []
+    app.state.headless_events = ExtractionEvents(publish=app.state.published_events.append)
     client = TestClient(app)
     auth = {"Authorization": f"Bearer {bridge_token()}", "X-Tenant": "default"}
     return client, app, auth, model
@@ -200,13 +218,14 @@ def test_rate_limit_is_429_with_retry_after_and_usage(env):
     app.state.headless = None
     for _ in range(2):
         assert client.get("/v1/usage", headers=auth).status_code == 200
-        client.post("/search", headers=auth, json={"query": "door"})
+        assert client.post("/search", headers=auth, json={"query": "door"}).status_code == 200
     r = client.post("/v1/extract", headers=auth, json={"files": ["d1"], "schema": SCHEMA})
     assert r.status_code == 429
     assert r.headers["retry-after"] == "60" and r.headers["x-usage-state"] == "exceeded"
     body = r.json()
     assert body["kind"] == "rate_limited" and body["limit"] == "requests"
     assert body["usage"]["limits"]["requests"]["state"] == "exceeded"
+    assert app.state.search.asked == ["door", "door"]
 
 
 def test_usage_endpoint_and_runs_listing_per_application(env):

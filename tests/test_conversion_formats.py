@@ -29,7 +29,10 @@ def _by_ext(formats):
 
 def test_every_listed_extension_is_dispatched_to_the_listed_plugin():
     reg = default_registry()
-    for g in conversion_formats(reg):
+    formats = conversion_formats(reg)
+    # Hardening: an empty list made this loop (and the test) pass vacuously.
+    assert sum(len(g["extensions"]) for g in formats) >= 20, formats
+    for g in formats:
         for ext in g["extensions"]:
             name = "x." + ext
             assert reg.for_mime(mime.detect(b"", name), name).name == g["plugin"], ext
