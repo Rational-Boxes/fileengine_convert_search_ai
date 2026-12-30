@@ -176,11 +176,15 @@ def search(request: Request, body: dict = Body(...), identity: Identity = Depend
     folders = body.get("folder_uids") or []
     if not isinstance(folders, list) or not all(isinstance(f, str) for f in folders):
         raise HTTPException(status_code=400, detail="folder_uids must be a list of folder ids")
+    query = body.get("query", "")
+    if query is not None and not isinstance(query, str):
+        raise HTTPException(status_code=422, detail="query must be a string")
     try:
         offset = int(body.get("offset", 0) or 0)
         limit = int(body.get("limit", 20))
-    except (TypeError, ValueError):
-        raise HTTPException(status_code=400, detail="limit and offset must be integers")
+    except (TypeError, ValueError, OverflowError):
+        # OverflowError: JSON 1e400 parses to inf, and int(inf) overflows.
+        raise HTTPException(status_code=422, detail="limit and offset must be integers")
     # The paging and scope keywords are passed only when used, so a search
     # service that predates them keeps working.
     extra = {}
@@ -190,11 +194,11 @@ def search(request: Request, body: dict = Body(...), identity: Identity = Depend
         extra["folder_uids"] = folders
     try:
         hits = request.app.state.search.search(
-            identity, body.get("query", ""), limit=limit, fuzzy=bool(body.get("fuzzy", True)),
+            identity, query, limit=limit, fuzzy=bool(body.get("fuzzy", True)),
             **extra)
     except GuardError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    out = {"query": (body.get("query") or "").strip(), "tenant": identity.tenant,
+    out = {"query": (query or "").strip(), "tenant": identity.tenant,
            "offset": offset,
            "hits": [{"file_uid": h.file_uid, "name": h.name, "snippet": h.snippet, "score": h.score}
                     for h in hits]}
@@ -297,14 +301,20 @@ def internal_search(request: Request, body: dict = Body(default={}),
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
     identity = Identity(user=user, roles=roles, tenant=tenant, authenticated=True)
+    query = (body or {}).get("query", "")
+    if query is not None and not isinstance(query, str):
+        raise HTTPException(status_code=422, detail="query must be a string")
+    try:
+        limit = int((body or {}).get("limit", 20))
+    except (TypeError, ValueError, OverflowError):
+        raise HTTPException(status_code=422, detail="limit must be an integer")
     try:
         hits = request.app.state.search.search(
-            identity, (body or {}).get("query", ""),
-            limit=int((body or {}).get("limit", 20)),
+            identity, query, limit=limit,
             fuzzy=bool((body or {}).get("fuzzy", True)))
     except GuardError as e:
         raise HTTPException(status_code=400, detail=str(e))
-    return {"query": ((body or {}).get("query") or "").strip(), "tenant": tenant,
+    return {"query": (query or "").strip(), "tenant": tenant,
             "hits": [{"file_uid": h.file_uid, "name": h.name, "snippet": h.snippet,
                       "score": h.score} for h in hits]}
 

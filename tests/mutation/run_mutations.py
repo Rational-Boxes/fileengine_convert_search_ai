@@ -43,6 +43,8 @@ class Case:
 
 
 F = "tests/test_fuzz_inputs.py::"
+K = "tests/test_fuzz_known_bugs.py::"
+R = "tests/test_request_safety.py::"
 
 CASES = [
     Case("M01", PKG + "mime.py",
@@ -187,6 +189,57 @@ CASES = [
          "and prior.status in (\"indexed\",))",
          ("tests/test_pipeline.py",),
          "a converted text-less document is re-converted on every pass"),
+    # ---- fix/hardening-findings regressions
+    Case("M28", PKG + "chunking.py",
+         "            while end - start > limit:\n",
+         "            while end - start >= limit:\n",
+         ("tests/test_chunking_equivalence.py",),
+         "linear hard cut emits an exact-multiple last piece early (changes chunk output)"),
+    Case("M29", PKG + "chunking.py",
+         "            line = line[start:]\n",
+         "            line = line[start + 1:]\n",
+         ("tests/test_chunking_equivalence.py", "tests/test_chunking.py"),
+         "linear hard cut drops a character at the seam"),
+    Case("M30", PKG + "api.py",
+         "    except (TypeError, ValueError, OverflowError):\n        # OverflowError",
+         "    except (TypeError, ValueError):\n        # OverflowError",
+         (K + "test_search_with_an_infinite_number_is_422_not_500",),
+         "/search no longer catches int(inf) OverflowError (500)"),
+    Case("M31", PKG + "api.py",
+         "    query = body.get(\"query\", \"\")\n    if query is not None and not isinstance(query, str):\n",
+         "    query = body.get(\"query\", \"\")\n    if False:\n",
+         (K + "test_search_with_a_non_string_query_is_422_not_500",),
+         "/search hands a non-string query on (GuardError 400, not the 422)"),
+    Case("M32", PKG + "request_safety.py",
+         "    app.add_middleware(LoneSurrogateGuard)\n",
+         "    pass\n",
+         (K + "test_a_lone_surrogate_in_a_json_body_is_a_clean_4xx",
+          R + "test_a_lone_surrogate_in_a_key_or_deep_value_is_refused"),
+         "lone-surrogate guard not installed"),
+    Case("M33", PKG + "request_safety.py",
+         "        if \"input\" in e:\n            e[\"input\"] = _safe(e[\"input\"])\n",
+         "        pass\n",
+         (R + "test_a_refusal_that_echoes_unserialisable_input_is_422_not_500",
+          R + "test_json_safe_errors_unit"),
+         "validation handler echoes the raw input (NaN/deep nesting -> 500)"),
+    Case("M34", PKG + "headless/extract.py",
+         "    if _depth(schema) > MAX_SCHEMA_DEPTH:\n",
+         "    if _depth(schema) > MAX_SCHEMA_DEPTH * 100:\n",
+         (K + "test_a_deeply_nested_schema_is_refused_as_a_bad_request",
+          K + "test_a_deeply_nested_schema_is_400_at_the_door"),
+         "schema depth cap effectively removed (RecursionError path)"),
+    Case("M35", PKG + "headless/promptsets.py",
+         "    if isinstance(v, float) and not math.isfinite(v):\n        raise",
+         "    if False:\n        raise",
+         (K + "test_normalise_refuses_a_non_finite_bound",
+          R + "test_prompt_set_create_refuses_non_finite_bounds",
+          R + "test_prompt_set_import_refuses_non_finite_bounds"),
+         "prompt-set bounds accept NaN/Infinity again"),
+    Case("M36", PKG + "headless/promptset_store.py",
+         "        r = copy.deepcopy(r)\n        drop_non_finite_bounds(r.get(\"body\"))\n",
+         "        r = copy.deepcopy(r)\n",
+         (R + "test_a_stored_non_finite_bound_does_not_make_reads_500",),
+         "stored non-finite bound read back raw (every read a 500)"),
 ]
 
 

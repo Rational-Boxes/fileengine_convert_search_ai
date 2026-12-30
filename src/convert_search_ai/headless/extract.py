@@ -164,10 +164,40 @@ def _check_schema(schema, config) -> None:
     for name in props:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_.\-]{0,63}", name):
             raise ExtractRequestError(f"field name {name!r} is not allowed")
+    if _depth(schema) > MAX_SCHEMA_DEPTH:
+        raise ExtractRequestError(f"schema is nested more than {MAX_SCHEMA_DEPTH} levels deep")
     try:
         Draft202012Validator.check_schema(schema)
     except SchemaError as e:
         raise ExtractRequestError(f"schema is not valid JSON Schema: {e.message}")
+    except RecursionError:
+        # Belt and braces: the depth cap above should make this unreachable.
+        raise ExtractRequestError("schema is nested too deeply")
+
+
+#: JSON nesting (objects + arrays) a schema may have. jsonschema's check_schema
+#: recurses per level and raised RecursionError (a 500) on a few hundred; a
+#: field schema needs a handful. Each nested object property costs two levels
+#: (``properties`` -> the property), so this is ~30 levels of nested objects.
+MAX_SCHEMA_DEPTH = 64
+
+
+def _depth(obj) -> int:
+    """Container nesting depth, walked iteratively (no recursion to overflow)."""
+    deepest, stack = 0, [(obj, 1)]
+    while stack:
+        cur, d = stack.pop()
+        if isinstance(cur, dict):
+            children = cur.values()
+        elif isinstance(cur, list):
+            children = cur
+        else:
+            continue
+        deepest = max(deepest, d)
+        if deepest > MAX_SCHEMA_DEPTH:
+            return deepest
+        stack.extend((c, d + 1) for c in children)
+    return deepest
 
 
 def fingerprint(obj) -> str:

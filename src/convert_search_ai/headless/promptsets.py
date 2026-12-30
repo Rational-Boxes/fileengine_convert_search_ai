@@ -34,6 +34,7 @@ from __future__ import annotations
 import datetime as _dt
 import hashlib
 import json
+import math
 import re
 from typing import List, Optional, Tuple
 
@@ -47,6 +48,9 @@ _NUMERIC = ("number", "integer")
 _FIELD_NAME = re.compile(r"[A-Za-z_][A-Za-z0-9_.\-]{0,63}")
 _SLUG = re.compile(r"[a-z0-9][a-z0-9._-]{2,63}")
 _COLOUR = re.compile(r"#[0-9A-Fa-f]{6}")
+#: A lone surrogate ("\\ud800" in JSON or double-quoted YAML) decodes to a str
+#: that cannot be encoded as UTF-8: stored, it made every response a 500.
+_LONE_SURROGATE = re.compile("[\ud800-\udfff]")
 
 MAX_NAME = 120
 MAX_DESCRIPTION = 2000
@@ -73,6 +77,8 @@ def _text(v, limit: int, what: str, where: str) -> str:
     if not isinstance(v, (str, int, float)) or isinstance(v, bool):
         raise DefinitionError(f"{what} must be text", where)
     s = str(v).strip()
+    if _LONE_SURROGATE.search(s):
+        raise DefinitionError(f"{what} is not valid Unicode text (a lone surrogate)", where)
     if len(s) > limit:
         raise DefinitionError(f"{what} is longer than {limit} characters", where)
     return s
@@ -83,7 +89,29 @@ def _number(v, what: str, where: str):
         return None
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         raise DefinitionError(f"{what} must be a number", where)
+    # Python's json/YAML parse NaN, Infinity and 1e400 (-> inf). None of them is valid
+    # JSON or JSONB, so a set holding one could not be read back (every GET
+    # was a 500) and its compiled schema compared against nothing.
+    if isinstance(v, float) and not math.isfinite(v):
+        raise DefinitionError(f"{what} must be a finite number", where)
     return v
+
+
+def drop_non_finite_bounds(body):
+    """Read-side repair for a stored body that predates the finite check:
+    a NaN/Infinity ``minimum``/``maximum`` is removed (treated as no bound), so
+    reading, exporting and running the set work instead of failing with a 500.
+    Returns the body (changed in place); anything not shaped like a body is
+    returned untouched."""
+    fields = body.get("fields") if isinstance(body, dict) else None
+    for f in fields if isinstance(fields, list) else ():
+        if not isinstance(f, dict):
+            continue
+        for bound in ("minimum", "maximum"):
+            v = f.get(bound)
+            if isinstance(v, float) and not math.isfinite(v):
+                del f[bound]
+    return body
 
 
 def normalise_field(raw, where: str) -> dict:
@@ -153,7 +181,7 @@ def normalise(raw, *, max_fields: int = 60, max_chars: int = 20000) -> dict:
     model = raw.get("model")
     if model in (None, ""):
         model = ""
-    elif not isinstance(model, str):
+    elif not isinstance(model, str) or _LONE_SURROGATE.search(model):
         raise DefinitionError("model must be a model id", where)
     fields_raw = raw.get("fields")
     if not isinstance(fields_raw, list) or not fields_raw:
@@ -323,7 +351,11 @@ def parse_import(text: str) -> List[Tuple[dict, List[str]]]:
     """``[(raw definition, warnings)]`` from a YAML (or JSON) file. Structure
     only; each definition is then normalised with the deployment's limits.
     Raises :class:`DefinitionError`; nothing is imported unless all parse."""
-    if len(text.encode("utf-8")) > MAX_FILE_BYTES:
+    try:
+        size = len(text.encode("utf-8"))
+    except UnicodeEncodeError:
+        raise DefinitionError("the file is not valid Unicode text (a lone surrogate)")
+    if size > MAX_FILE_BYTES:
         raise DefinitionError(f"the file is larger than {MAX_FILE_BYTES // 1024} KB")
     try:
         data = _yaml().safe_load(text)

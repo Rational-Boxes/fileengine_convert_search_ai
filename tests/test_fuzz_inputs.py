@@ -14,10 +14,11 @@ No new dependencies: ``random.Random`` only. Nothing here touches Postgres,
 Redis, LDAP, the core or any model endpoint — the routes run on the in-memory
 fakes of test_headless_routes / test_promptset_routes.
 
-Inputs known to crash the product today are NOT part of the random mix (they
-would make every run fail on a bug that is already pinned): each is pinned
-individually as a strict xfail in test_fuzz_known_bugs.py. Set
-FUZZ_INCLUDE_KNOWN_BUGS=1 to mix them back in, e.g. after a fix.
+Lone surrogates and NaN/Infinity used to crash the product and were kept out
+of the random mix while they were pinned as strict xfails in
+test_fuzz_known_bugs.py. Those bugs are fixed (fix/hardening-findings), so the
+inputs are now part of the default mix; FUZZ_INCLUDE_KNOWN_BUGS=0 leaves them
+out again, should a regression need bisecting.
 """
 from __future__ import annotations
 
@@ -34,7 +35,7 @@ import pytest
 
 ITER = max(1, int(os.environ.get("FUZZ_ITERATIONS", "200")))
 SEED = int(os.environ.get("FUZZ_SEED", "20261230"))
-INCLUDE_KNOWN = os.environ.get("FUZZ_INCLUDE_KNOWN_BUGS") == "1"
+INCLUDE_KNOWN = os.environ.get("FUZZ_INCLUDE_KNOWN_BUGS", "1") != "0"
 
 
 def _iters(fraction: float = 1.0) -> int:
@@ -63,7 +64,7 @@ TRAVERSAL = ["../../etc/passwd", "/etc/passwd", "..\\..\\win.ini", "%2e%2e%2f%2e
              "....//....//", "a/../../b", "\\\\server\\share", "file:///etc/passwd"]
 ODD_STRINGS = ["", " ", "\t\n", "\x00", "a\x00b", "x" * 100_000, "\r\n\r\n",
                "*)(uid=*", "😀" * 50, " ", "null", "NaN"] + HOMOGLYPHS + TRAVERSAL
-# Lone surrogates crash several routes today (pinned in test_fuzz_known_bugs).
+# Lone surrogates used to crash several routes (now refused with a 422).
 SURROGATES = ["\ud800", "a\udfffb"]
 NUMBERS = [-1, 0, 1, 2 ** 31, 2 ** 63, 2 ** 64, -(2 ** 63) - 1, 1e308, -0.0, 0.5]
 NONFINITE = [float("nan"), float("inf"), float("-inf")]
@@ -310,7 +311,7 @@ def test_fuzz_extract_windows_cover_the_text_within_size():
 def test_fuzz_guards_caps_hold_for_out_of_range_numbers():
     """cap_limit/cap_k: a result in [1, max] (or >= 1 when uncapped) for any
     integer; non-integers raise ValueError/TypeError/OverflowError (the /search
-    route turns two of those into 400 — see test_fuzz_known_bugs for the third).
+    route turns all three into 422)
     cap_text_bytes: never more than max bytes, always valid UTF-8, a prefix."""
     from convert_search_ai import guards
     r = _rng("guards")
@@ -353,11 +354,6 @@ def test_fuzz_check_query():
         except GuardError:
             s = q.strip() if isinstance(q, str) else ""
             assert not s or (cap and len(s) > cap) or not isinstance(q, str), _where(i, case)
-            continue
-        except AttributeError:
-            # A truthy non-string (list/dict/number) has no .strip(): reaches
-            # the /search route as a 500 — pinned in test_fuzz_known_bugs.
-            assert not isinstance(q, str) and q, _where(i, case)
             continue
         assert isinstance(q, str) and out == q.strip() and out, _where(i, case)
         assert not cap or len(out) <= cap, _where(i, case)

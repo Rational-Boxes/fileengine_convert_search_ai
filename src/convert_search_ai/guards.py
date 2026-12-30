@@ -30,6 +30,8 @@ class GuardError(Exception):
 
 def check_query(query: str, max_chars: int) -> str:
     """Return the trimmed query, or raise GuardError if empty / over the cap."""
+    if query is not None and not isinstance(query, str):
+        raise GuardError("query must be a string")
     q = (query or "").strip()
     if not q:
         raise GuardError("query is required")

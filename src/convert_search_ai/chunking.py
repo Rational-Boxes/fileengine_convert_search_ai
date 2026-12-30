@@ -61,12 +61,19 @@ def _split_oversized(block: str, limit: int) -> List[str]:
     pieces: List[str] = []
     buf = ""
     for line in block.split("\n"):
-        while len(line) > limit:            # a single unsplittable line
+        if len(line) > limit:               # a single unsplittable line
             if buf:
                 pieces.append(buf)
                 buf = ""
-            pieces.append(line[:limit])
-            line = line[limit:]
+            # Walk an index rather than re-slicing the remainder: `line =
+            # line[limit:]` copied what was left for every piece, so one long
+            # line cost O(n^2 / limit) (a 12 MiB line took ~9 s). The last piece
+            # (1..limit chars) stays in `line` and packs below, as before.
+            start, end = 0, len(line)
+            while end - start > limit:
+                pieces.append(line[start:start + limit])
+                start += limit
+            line = line[start:]
         candidate = (buf + "\n" + line) if buf else line
         if buf and len(candidate) > limit:
             pieces.append(buf)
