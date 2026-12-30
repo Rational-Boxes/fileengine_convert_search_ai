@@ -58,6 +58,10 @@ def automation_identity(user: str, tenant: str, roles) -> Identity:
                     client_key_id=AUTO_KEY, client_label="Folder automation")
 
 
+#: Socket read timeout for the queue's client: headroom over the 5 s block.
+READ_SOCKET_TIMEOUT_S = 30
+
+
 class JobQueue:
     def __init__(self, config, redis_factory: Optional[Callable] = None):
         self.config = config
@@ -71,8 +75,13 @@ class JobQueue:
             else:
                 import redis
                 c = self.config
+                # redis-py 8 defaults socket_timeout to 5 s, the same as the
+                # XREADGROUP block below, so on an idle stream the socket
+                # deadline raced the server's empty reply and most polls raised
+                # TimeoutError. Give the read headroom over the block.
                 self._r = redis.Redis(host=c.redis_host, port=c.redis_port,
-                                      password=c.redis_password or None, db=c.redis_db)
+                                      password=c.redis_password or None, db=c.redis_db,
+                                      socket_timeout=READ_SOCKET_TIMEOUT_S)
         return self._r
 
     def ensure_group(self) -> None:
@@ -100,7 +109,14 @@ class JobQueue:
             return {}
 
     def read(self, consumer: str, block_ms: int = 5000):
-        resp = self._redis().xreadgroup(GROUP, consumer, {STREAM: ">"}, count=1, block=block_ms)
+        import redis  # lazy
+        try:
+            resp = self._redis().xreadgroup(GROUP, consumer, {STREAM: ">"}, count=1,
+                                            block=block_ms)
+        except redis.exceptions.TimeoutError:
+            # No new job within the block. Not an error: raising here aborted
+            # the whole step, so the retry claim after it never ran.
+            return
         for _s, messages in resp or []:
             for msg_id, fields in messages:
                 yield (msg_id.decode() if isinstance(msg_id, bytes) else msg_id,

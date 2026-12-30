@@ -334,6 +334,16 @@ CASES = [
          "            if True:\n",
          (T + "test_media_jobs_skip_a_schema_whose_suffix_is_not_a_tenant_name",),
          "a schema suffix that is not a tenant name is re-routed by schema_name"),
+    Case("M52", PKG + "headless/jobs.py",
+         "        except redis.exceptions.TimeoutError:\n            # No new job within the block.",
+         "        except KeyError:\n            # No new job within the block.",
+         ("tests/test_extract_jobs_redis_timeout.py",),
+         "an idle-stream read timeout aborts the job step again"),
+    Case("M53", PKG + "headless/jobs.py",
+         "                                      socket_timeout=READ_SOCKET_TIMEOUT_S)\n",
+         "                                      )\n",
+         ("tests/test_extract_jobs_redis_timeout.py::test_the_client_reads_with_headroom_over_the_block",),
+         "the job queue client falls back to redis-py's 5 s socket timeout"),
 ]
 
 
