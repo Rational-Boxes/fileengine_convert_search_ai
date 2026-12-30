@@ -58,6 +58,7 @@ from .bridge_auth import AuthUnavailable
 from .http_auth import (GeneratedKeyPresented, extract_tenant, resolve_identity,
                         resolve_identity_or_none)
 from .ldap_auth import Identity, authenticate
+from .tenant_access import valid_tenant_name
 from .usage_record import attribute
 
 router = APIRouter()
@@ -91,6 +92,8 @@ def _identity(request: Request) -> Identity:
     config: Config = request.app.state.config
     headers = {k.lower(): v for k, v in request.headers.items()}
     tenant = extract_tenant(headers, headers.get("host", ""), config.tenant)
+    if not tenant:     # an X-Tenant that is not a tenant name: refused, never passed on
+        raise HTTPException(status_code=400, detail="invalid X-Tenant")
     try:
         ident = resolve_identity(headers.get("authorization", ""), tenant, config,
                                  request.app.state.token_store,
@@ -264,7 +267,8 @@ def internal_document_text(file_uid: str, request: Request, body: dict = Body(de
     _require_internal(config, x_internal_auth)
 
     user = (body or {}).get("user") or ""
-    tenant = (body or {}).get("tenant") or ""
+    # The tenant-name rule: lower-cased, [a-z0-9_]+, else "" (refused below).
+    tenant = valid_tenant_name((body or {}).get("tenant") or "")
     roles = list((body or {}).get("roles") or [])
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
@@ -296,7 +300,8 @@ def internal_search(request: Request, body: dict = Body(default={}),
     _require_internal(config, x_internal_auth)
 
     user = (body or {}).get("user") or ""
-    tenant = (body or {}).get("tenant") or ""
+    # The tenant-name rule: lower-cased, [a-z0-9_]+, else "" (refused below).
+    tenant = valid_tenant_name((body or {}).get("tenant") or "")
     roles = list((body or {}).get("roles") or [])
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
@@ -382,7 +387,16 @@ async def chat(ws: WebSocket) -> None:
     auth = headers.get("authorization", "")
     if not auth and ws.query_params.get("token"):
         auth = "Bearer " + ws.query_params["token"]
-    tenant = ws.query_params.get("tenant") or extract_tenant(headers, headers.get("host", ""), config.tenant)
+    # ``?tenant=`` (a browser cannot set headers on a WebSocket) obeys the same
+    # tenant-name rule as X-Tenant: unusable -> refused, never passed through.
+    raw_tenant = ws.query_params.get("tenant")
+    tenant = (valid_tenant_name(raw_tenant) if raw_tenant
+              else extract_tenant(headers, headers.get("host", ""), config.tenant))
+    if not tenant:
+        await ws.accept()
+        await ws.send_json({"type": "error", "error": "invalid tenant"})
+        await ws.close(code=4400)
+        return
 
     try:
         identity = await run_in_threadpool(
@@ -628,8 +642,12 @@ def ingest_reconcile(request: Request, tenant: str | None = Query(default=None),
     config = request.app.state.config
     if not _check_core(config):
         return JSONResponse(status_code=503, content={"error": "core not reachable"})
-    if tenant and tenant != ident.tenant:
-        raise HTTPException(status_code=403, detail="cannot reconcile another tenant")
+    if tenant:
+        named = valid_tenant_name(tenant)
+        if not named:
+            raise HTTPException(status_code=400, detail="invalid tenant")
+        if named != ident.tenant:
+            raise HTTPException(status_code=403, detail="cannot reconcile another tenant")
     from .reconcile import reconcile, sweep
     target = ident.tenant
     counts = (reconcile if mode == "full" else sweep)(config, target, max_files=max_files)
@@ -832,7 +850,7 @@ async def internal_republish_media(file_uid: str, request: Request, body: dict =
     if not getattr(config, "media_enabled", True):
         raise HTTPException(status_code=404, detail="media publishing is disabled")
     b = body or {}
-    user, tenant = b.get("user") or "", b.get("tenant") or ""
+    user, tenant = b.get("user") or "", valid_tenant_name(b.get("tenant") or "")
     if not user or not tenant:
         raise HTTPException(status_code=400, detail="user and tenant are required")
     identity = Identity(user=user, roles=list(b.get("roles") or []), tenant=tenant,

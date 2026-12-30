@@ -144,8 +144,8 @@ def connect_for_tenant(config: Config, tenant: str, provision: bool = False, rea
     ``readonly=True`` routes reads to the replica during a master outage and **skips
     schema DDL** — a read-only standby can't run it, and replication keeps the schema
     in sync."""
+    name = schema_name(tenant)          # refuses an unusable name before connecting
     conn = connect(config, readonly=readonly)
-    name = schema_name(tenant)
     if not readonly and tenant not in _provisioned:
         with _provision_lock:
             if tenant not in _provisioned:   # another thread may have just done it

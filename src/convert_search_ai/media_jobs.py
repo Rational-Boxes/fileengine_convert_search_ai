@@ -28,10 +28,13 @@ test while the real query failed.
 from __future__ import annotations
 
 import datetime as _dt
+import logging
 import threading
 import uuid
 from dataclasses import dataclass, field, replace
 from typing import Dict, List, Optional
+
+log = logging.getLogger("convert_search_ai.media_jobs")
 
 #: Terminal states. A job in one of these is never picked up again.
 TERMINAL = ("succeeded", "skipped", "failed", "cancelled")
@@ -251,9 +254,19 @@ class PostgresMediaJobStore:
         with connect(self.config, readonly=True) as conn, conn.cursor() as cur:
             cur.execute("SELECT table_schema FROM information_schema.tables "
                         "WHERE table_name = 'media_jobs' AND table_schema LIKE 'tenant\\_%%'")
-            out = sorted(r[0][len("tenant_"):] for r in cur.fetchall())
+            found = [r[0][len("tenant_"):] for r in cur.fetchall()]
             conn.commit()
-            return out
+        # A schema whose suffix is not already a tenant name (made before the
+        # tenant-name rule, e.g. mixed case) would map to a DIFFERENT schema
+        # through schema_name, so it is skipped, loudly, not re-routed.
+        from .tenant_access import valid_tenant_name
+        out = []
+        for t in found:
+            if valid_tenant_name(t) == t:
+                out.append(t)
+            else:
+                log.warning("media jobs: skipping schema tenant_%s: not a tenant name", t)
+        return sorted(out)
 
 
 # ── in memory ───────────────────────────────────────────────────────────────
